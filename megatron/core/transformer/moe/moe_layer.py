@@ -762,7 +762,14 @@ class MoELayer(BaseMoELayer):
                 if intermediate_tensors is not None:
                     hidden_states, probs = intermediate_tensors
 
-                if isinstance(self.token_dispatcher, MoEDecomposedAlltoAllDispatcher):
+                decomposed = isinstance(self.token_dispatcher, MoEDecomposedAlltoAllDispatcher)
+                if decomposed and not self.token_dispatcher.use_decomposed:
+                    # Demand below moe_decomposed_thresh: the stock branch below, through the
+                    # methods the dispatcher inherits. Every rank decided this from the same D.
+                    decomposed = False
+                    if timing is not None:
+                        timing.path = f"{timing.path}:stock"
+                if decomposed:
                     # Dispatch, expert compute and combine pipelined per matching on side
                     # streams; timed per matching / batch inside.
                     output = self.token_dispatcher.dispatch_compute_combine(

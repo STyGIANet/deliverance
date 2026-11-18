@@ -123,8 +123,10 @@ class TestDecomposedDispatcherPreprocess:
         )
         moe_layer = container.moe_layer
         dispatcher = moe_layer.token_dispatcher
-        # The test container does not forward this config field; set it on the dispatcher.
+        # The test container does not forward these config fields; set them on the dispatcher.
         dispatcher.coalesce_tokens = coalesce_tokens
+        # The inputs are a few KiB: without this the default threshold sends them to the stock path.
+        dispatcher.thresh = 0
         assert isinstance(dispatcher, MoEDecomposedAlltoAllDispatcher)
 
         rank = torch.distributed.get_rank()
@@ -139,6 +141,7 @@ class TestDecomposedDispatcherPreprocess:
 
         n, me = ep_size, dispatcher.ep_rank
         demand = dispatcher.demand
+        assert dispatcher.use_decomposed
 
         # The same demand matrix and schedule on every rank.
         for other in _all_gather_cpu(demand):
@@ -180,6 +183,60 @@ class TestDecomposedDispatcherPreprocess:
         elif coalesce_tokens == 0:
             assert dispatcher.batches == [(k, k) for k in range(n)]
 
+    @pytest.mark.parametrize("metric", ["total", "max_port"])
+    def test_threshold_decision(self, metric):
+        """The size metric matches D, every rank takes the same path, and below the threshold no
+        schedule is built. Token counts differ per rank, so rank-local sizes would disagree."""
+        ep_size = Utils.world_size
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=ep_size,
+            pp_size=1,
+            num_moe_experts=ep_size * 2,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="aux_loss",
+            moe_token_dispatcher_type="decomposed_alltoall",
+        )
+        moe_layer = container.moe_layer
+        dispatcher = moe_layer.token_dispatcher
+        dispatcher.thresh_metric = metric
+
+        rank = torch.distributed.get_rank()
+        torch.manual_seed(1000 + rank)
+        hidden_states = torch.randn(
+            (16 * (rank + 1), 1, moe_layer.config.hidden_size), dtype=torch.float32
+        ).cuda()
+        probs, routing_map = apply_module(moe_layer.router)(hidden_states)
+
+        def preprocess(thresh):
+            dispatcher.thresh = thresh
+            dispatcher.dispatch_preprocess(hidden_states, routing_map, probs)
+            return dispatcher.demand_bytes
+
+        size = preprocess(0)
+        demand = dispatcher.demand
+        row_bytes = moe_layer.config.hidden_size * hidden_states.element_size()
+        if metric == "total":
+            expected_rows = demand.sum()
+        else:
+            off_diagonal = demand.copy()
+            np.fill_diagonal(off_diagonal, 0)
+            expected_rows = max(off_diagonal.sum(axis=1).max(), off_diagonal.sum(axis=0).max())
+        assert size == expected_rows * row_bytes
+        # The same size on every rank, although each rank sends a different amount.
+        assert [int(s[0]) for s in _all_gather_cpu(np.array([size]))] == [size] * ep_size
+
+        # Exactly at the threshold: decomposed.
+        assert preprocess(size) == size
+        assert dispatcher.use_decomposed and dispatcher.schedule is not None
+
+        # Just above: stock, and no schedule built.
+        preprocess(size + 1)
+        assert not dispatcher.use_decomposed
+        assert dispatcher.schedule is None and dispatcher.schedule_cpu_us is None
+        for other in _all_gather_cpu(np.array([dispatcher.use_decomposed])):
+            assert not other[0]
+
 
 @pytest.mark.skipif(Utils.world_size < 2, reason="decomposed_alltoall needs EP > 1")
 class TestDecomposedDispatcherForward:
@@ -188,7 +245,9 @@ class TestDecomposedDispatcherForward:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    def _compare(self, num_local_experts, coalesce_tokens, moe_grouped_gemm, tokens_for_rank):
+    def _compare(
+        self, num_local_experts, coalesce_tokens, moe_grouped_gemm, tokens_for_rank, thresh=0
+    ):
         ep_size = Utils.world_size
         container = MoEModelTestContainer(
             tp_size=1,
@@ -210,6 +269,8 @@ class TestDecomposedDispatcherForward:
         dispatcher = decomposed.token_dispatcher
         assert isinstance(dispatcher, MoEDecomposedAlltoAllDispatcher)
         dispatcher.coalesce_tokens = coalesce_tokens
+        # Default 0: the inputs are a few KiB, so the default threshold would test the stock path.
+        dispatcher.thresh = thresh
 
         rank = torch.distributed.get_rank()
         torch.manual_seed(1000 + rank)
@@ -222,7 +283,49 @@ class TestDecomposedDispatcherForward:
             for _ in range(2):
                 actual, _ = decomposed(hidden_states)
         torch.cuda.synchronize()
+        # For tests that run further forwards on the same layer and input.
+        self.dispatcher, self.decomposed_layer, self.hidden_states = (
+            dispatcher,
+            decomposed,
+            hidden_states,
+        )
         return expected, actual
+
+    @pytest.mark.parametrize("metric", ["total", "max_port"])
+    @pytest.mark.parametrize("num_local_experts", [1, 2])
+    def test_below_threshold_runs_stock_bitwise(self, num_local_experts, metric):
+        # Default threshold (64 MiB) against a few KiB of demand: the stock path, bit for bit.
+        dispatch_compute_combine = MoEDecomposedAlltoAllDispatcher.dispatch_compute_combine
+        called = []
+
+        def spy(self, *args, **kwargs):
+            called.append(True)
+            return dispatch_compute_combine(self, *args, **kwargs)
+
+        MoEDecomposedAlltoAllDispatcher.dispatch_compute_combine = spy
+        try:
+            expected, actual = self._compare(
+                num_local_experts, 0, False, lambda rank: 16 * (rank + 1), thresh=64 * 2**20
+            )
+        finally:
+            MoEDecomposedAlltoAllDispatcher.dispatch_compute_combine = dispatch_compute_combine
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert not called
+        assert not self.dispatcher.use_decomposed and self.dispatcher.schedule is None
+
+    @pytest.mark.parametrize("tau", [0, None])
+    def test_alternating_paths(self, tau):
+        """Forwards switch between the stock and decomposed paths on the same dispatcher, its
+        streams and communicators: no hang, and each forward matches stock."""
+        expected, _ = self._compare(1, tau, False, lambda rank: 64 if rank == 0 else 8 * rank)
+        dispatcher = self.dispatcher
+        for thresh, decomposed in ((2**62, False), (0, True), (2**62, False), (0, True)):
+            dispatcher.thresh = thresh
+            with torch.no_grad():
+                actual, _ = self.decomposed_layer(self.hidden_states)
+            torch.cuda.synchronize()
+            assert dispatcher.use_decomposed == decomposed
+            torch.testing.assert_close(actual, expected)
 
     @pytest.mark.parametrize("moe_grouped_gemm", [False, True])
     @pytest.mark.parametrize("num_local_experts", [1, 2, 4])
@@ -279,6 +382,8 @@ class TestDecomposedDispatcherForward:
         schedule = [(np.arange(ep_size) + s) % ep_size for s in shifts]
         dispatcher.decompose_fn = lambda demand: [perm.copy() for perm in schedule]
         dispatcher.order_fn = lambda matchings, demand: matchings
+        # A few KiB of demand: force the decomposed path.
+        dispatcher.thresh = 0
         # One expert call per matching, so the combine of round 1 can run while the dispatch
         # of round 2 is still pending.
         dispatcher.coalesce_tokens = 0

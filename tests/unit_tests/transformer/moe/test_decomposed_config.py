@@ -23,6 +23,19 @@ def test_decomposed_alltoall_defaults():
     assert config.moe_decomposed_coalesce_tokens == 0
     assert config.moe_decomposed_decompose == "greedy_mw"
     assert config.moe_decomposed_order == "largest_first"
+    assert config.moe_decomposed_thresh == 64 * 2**20
+    assert config.moe_decomposed_thresh_metric == "total"
+
+
+@pytest.mark.parametrize("thresh", [0, 1, 64 * 2**20])
+@pytest.mark.parametrize("metric", ["total", "max_port"])
+def test_decomposed_alltoall_accepts_thresh(thresh, metric):
+    config = _make_decomposed_config(
+        moe_decomposed_thresh=thresh, moe_decomposed_thresh_metric=metric
+    )
+
+    assert config.moe_decomposed_thresh == thresh
+    assert config.moe_decomposed_thresh_metric == metric
 
 
 @pytest.mark.parametrize("num_moe_experts", [8, 16, 64])
@@ -77,6 +90,7 @@ def test_decomposed_alltoall_accepts_coalesce_tokens(coalesce_tokens):
         pytest.param(
             {"moe_decomposed_coalesce_tokens": -1}, "must be None or >= 0", id="negative-tau"
         ),
+        pytest.param({"moe_decomposed_thresh": -1}, "must be >= 0", id="negative-thresh"),
     ],
 )
 def test_decomposed_alltoall_rejects_unsupported_configurations(overrides, message):

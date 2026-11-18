@@ -992,6 +992,14 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
         self.decompose_fn = DECOMPOSE_FNS[config.moe_decomposed_decompose]
         self.order_fn = ORDER_FNS[config.moe_decomposed_order]
         self.coalesce_tokens = config.moe_decomposed_coalesce_tokens
+        self.thresh = config.moe_decomposed_thresh
+        self.thresh_metric = config.moe_decomposed_thresh_metric
+
+        # Per-forward path decision, made in dispatch_preprocess() from the demand matrix: size of
+        # the demand in bytes (thresh_metric), and whether this forward takes the decomposed path.
+        # Every rank holds the same demand matrix, so every rank decides the same way.
+        self.demand_bytes = None
+        self.use_decomposed = None
 
         # Per-forward schedule, built on the CPU by _build_schedule(). Receive chunk 0 holds the
         # local tokens (diagonal, not routed); chunk k >= 1 holds the tokens from the source of
@@ -1091,16 +1099,51 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
     def dispatch_preprocess(
         self, hidden_states: torch.Tensor, routing_map: torch.Tensor, probs: torch.Tensor
     ):
-        """Stock metadata and permutation, then the matching schedule on the CPU."""
+        """Stock metadata and permutation, then the path decision and, if decomposed, the matching
+        schedule on the CPU."""
         permutated_local_input_tokens, permuted_probs = super().dispatch_preprocess(
             hidden_states, routing_map, probs
         )
-        # The stock path waits for the DtoH copy in token_dispatch(), which this path never calls.
+        # The stock path waits for the DtoH copy in token_dispatch(), which the decomposed path
+        # never calls. On the stock fallback, token_dispatch() re-enters this sync point, but only
+        # to synchronize an event that has already completed.
         self.tokens_per_expert = self._maybe_dtoh_and_synchronize(
             "before_ep_alltoall", self.tokens_per_expert
         )
-        self._build_schedule()
+        n, me = self.ep_size, self.ep_rank
+        # [tp_size=1, ep_size, num_experts] -> [src, dst, local expert]
+        counts = np.asarray(self.num_global_tokens_per_expert, dtype=np.int64).reshape(
+            n, n, self.num_local_experts
+        )
+        self.demand = counts.sum(axis=-1)
+        self.tokens_per_src_expert = counts[:, me, :]  # All tokens this rank receives
+
+        # Decide as soon as the demand is on the CPU, before any decomposed-only work.
+        tokens = permutated_local_input_tokens
+        self.demand_bytes = self._demand_bytes(tokens.shape[-1] * tokens.element_size())
+        self.use_decomposed = self.demand_bytes >= self.thresh
+        if self.use_decomposed:
+            self._build_schedule()
+        else:
+            self.schedule = None
+            self.schedule_cpu_us = None
         return permutated_local_input_tokens, permuted_probs
+
+    def _demand_bytes(self, row_bytes: int) -> int:
+        """Size of the demand matrix in bytes under self.thresh_metric.
+
+        Computed from the demand matrix only, never from rank-local values, so every rank gets the
+        same number and takes the same path. Ranks on different paths would hang.
+        """
+        if self.thresh_metric == "total":
+            rows = int(self.demand.sum())
+        elif self.thresh_metric == "max_port":
+            off_diagonal = self.demand.copy()
+            np.fill_diagonal(off_diagonal, 0)
+            rows = int(max(off_diagonal.sum(axis=1).max(), off_diagonal.sum(axis=0).max()))
+        else:
+            raise ValueError(f"unknown moe_decomposed_thresh_metric: {self.thresh_metric}")
+        return rows * row_bytes
 
     def _build_schedule(self) -> None:
         """Decompose the demand matrix and lay out the receive buffer and compute batches."""
@@ -1110,13 +1153,8 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
         self.schedule_cpu_us = (time.perf_counter() - start) * 1e6
 
     def _build_schedule_impl(self) -> None:
-        n, me, num_local = self.ep_size, self.ep_rank, self.num_local_experts
-        # [tp_size=1, ep_size, num_experts] -> [src, dst, local expert]
-        counts = np.asarray(self.num_global_tokens_per_expert, dtype=np.int64).reshape(
-            n, n, num_local
-        )
-        self.demand = counts.sum(axis=-1)
-        self.tokens_per_src_expert = counts[:, me, :]  # All tokens this rank receives
+        # self.demand and self.tokens_per_src_expert come from dispatch_preprocess().
+        me = self.ep_rank
         self.schedule = self.order_fn(self.decompose_fn(self.demand), self.demand)
 
         input_splits = np.asarray(self.input_splits, dtype=np.int64)
@@ -1219,6 +1257,10 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
         assert (
             not torch.is_grad_enabled() or not permuted_tokens.requires_grad
         ), "MoEDecomposedAlltoAllDispatcher is forward-only (inference)"
+        assert self.use_decomposed, (
+            "dispatch_compute_combine() called for a forward that dispatch_preprocess() sent to "
+            "the stock path"
+        )
         me = self.ep_rank
         main = torch.cuda.current_stream()
         total_recv = self.recv_offsets[-1] + self.recv_counts[-1]

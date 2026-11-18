@@ -88,6 +88,7 @@ Implementation plan: [decomposed-a2a-plan.md](decomposed-a2a-plan.md).
 | Take `D` as the system produces it (no masking of padded / dummy tokens); only the transport changes | Agreed |
 | `num_local_experts > 1` supported from the start. Communication is unchanged because max-weight realises each `(src, dst)` pair in exactly one matching: a chunk is all of `src`'s tokens for `dst`, as in the stock alltoallv. Compute expert-sorts batches that span several sources | Agreed |
 | Dev target: TP=1, EP=8 on Mixtral (one expert per rank); multi-expert correctness tested at unit level | Proposed |
+| Size-based fallback: per layer, if size(D) < `moe_decomposed_thresh` (default 64 MiB), run the stock alltoallv path instead. Decided from `D` right after the existing DtoH sync, before any decomposed-only work. Metric selectable (`total` default, `max_port`). See "Fallback threshold" | Agreed |
 
 ## Checklist
 
@@ -209,6 +210,10 @@ Implementation plan: [decomposed-a2a-plan.md](decomposed-a2a-plan.md).
   mark the transfer's end. For timing, a start event on `s_disp` marks when the call was issued,
   not when NCCL started moving data.
 - **Schedule must be identical on every rank.** Use deterministic tie-breaking.
+- **The fallback decision must be identical on every rank.** If one rank runs the stock alltoallv
+  while another posts P2P matchings, both hang. Compute the size only from `D` (the same on every
+  rank after the count all-gather), never from rank-local values such as this rank's own send
+  bytes.
 - **Zero-token pairs: post per op, not per rank.** In a matching a rank may send nothing but
   still receive (or the reverse). Post a send only if `D[me, dst] > 0` and a receive only if
   `D[src, me] > 0`. Both ends read the same `D`, so they always agree. Skipping a whole matching
@@ -448,7 +453,8 @@ SYS (through UPI).
 - **Small-matching merge:** fold matchings below the compute knee (~256 tokens, Fig. 1) into a
   neighbour, or fall back to stock A2A for the residual.
 - **Intra-matching imbalance (§3.3):** split heavy pairs across consecutive matchings.
-- **Adaptive fallback:** stock A2A when total tokens are small (decode steps, Fig. 3).
+- **Adaptive fallback:** stock A2A when total tokens are small (decode steps, Fig. 3). In
+  progress as plan step 9; see "Fallback threshold".
 - **Host (CPU) overhead per call.** Measured 2026-11-01: ~130 µs per P2P call and ~500 µs per
   `SequentialMLP` call. In decode the path is CPU-bound (the GPU runs each kernel as soon as it
   is launched), so no overlap is possible there. Options:
@@ -471,6 +477,34 @@ SYS (through UPI).
 - **Decomposition cost:** cache by `D` for repeated decode shapes. Overlap it with permute.
 - **Buffers:** preallocate recv/out buffers across layers.
 - **Shared experts:** overlap with matching-1 dispatch (Mixtral has none; relevant for DeepSeek).
+
+## Fallback threshold
+
+Plan step 9. Per layer, the dispatcher runs the decomposed path only when size(D) >=
+`moe_decomposed_thresh` (default 64 MiB); otherwise it runs the stock alltoallv path.
+
+**Open: which size metric.** The default, `total`, is the sum of the whole demand matrix including
+the diagonal. The alternative, `max_port`, is the busiest GPU's off-diagonal send or receive
+volume. The standalone benchmark (`/home/ez/pdd_test/results/20261116_235407_mx_rawx`, Mixtral-8x22B
+traced matrices, 12288 B rows, 8x RTX PRO 6000 over PCIe) puts the alltoallv vs `decomposed_t0` /
+`t512` crossover at:
+
+| Matrix | total (MiB) | busiest sender | busiest receiver | max_port |
+| --- | --- | --- | --- | --- |
+| mx_decode | 40-48 | 5-6 | 18-21 | 18-21 |
+| mx_1sender | 26-29 | 22-24 | 4 | 22-24 |
+| mx_partial | 136-148 | 26-28 | 18-20 | 26-28 |
+| mx_ragged | 148-176 | 20-23 | 22-26 | 22-26 |
+| mx_full | 148-161 | 17-18 | 20-22 | 20-22 |
+| mx_full_hot | 88-136 | 10-16 | 17-27 | 17-27 |
+
+- `total` spreads about 6.7x across shapes; `max_port` about 1.6x.
+- With `total` at 64 MiB, the dense matrices (the prefill-like ones) take the decomposed path
+  between 64 MiB and about 100-160 MiB, where it is 1.1-1.5x slower than stock. The sparse ones
+  (decode, one sender) switch at about the right point.
+- One run, one machine, several brackets within noise. The traces are Mixtral-8x22B, while the dev
+  target is Mixtral-8x7B (8192 B rows, smaller expert), so the compute/comm balance and the
+  crossover can differ. Compare both metrics in end-to-end runs before choosing.
 
 ## Benchmark testbed
 

@@ -1000,6 +1000,17 @@ class TransformerConfig(ModelParallelConfig):
     """Order in which the 'decomposed_alltoall' dispatcher issues the matchings. 'largest_first'
     sorts by the largest pair in each matching; 'as_is' keeps the decomposition order."""
 
+    moe_decomposed_thresh: int = 64 * 2**20
+    """Size threshold (bytes) for the 'decomposed_alltoall' dispatcher. Each layer measures the
+    token demand matrix with moe_decomposed_thresh_metric; at or above the threshold it runs the
+    decomposed path, below it the stock alltoallv path. 0 always runs the decomposed path."""
+
+    moe_decomposed_thresh_metric: Literal['total', 'max_port'] = 'total'
+    """Size metric compared with moe_decomposed_thresh. 'total': all routed tokens in the demand
+    matrix, local (diagonal) tokens included. 'max_port': the largest off-diagonal send or receive
+    volume of any EP rank. Bytes per token = hidden size x element size. Which metric predicts the
+    crossover better is still under investigation."""
+
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
 
@@ -1657,6 +1668,10 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "moe_decomposed_coalesce_tokens must be None or >= 0, got "
                 f"{self.moe_decomposed_coalesce_tokens}."
+            )
+        if self.moe_decomposed_thresh < 0:
+            raise ValueError(
+                f"moe_decomposed_thresh must be >= 0, got {self.moe_decomposed_thresh}."
             )
 
     def __post_init__(self):

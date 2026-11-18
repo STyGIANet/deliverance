@@ -45,6 +45,7 @@ them is done.
 | 6 | Correctness tests vs stock | `tests/unit_tests/transformer/moe/` |
 | 7 | Timing hooks in the decomposed path | `megatron/core/transformer/moe/moe_timing.py`, `token_dispatcher.py` |
 | 8 | End-to-end runs and the comparison | `deliverance/scripts/run_moe_inference.sh`, `analyse_moe_timing.py` |
+| 9 | Size-based fallback to the stock path | `transformer_config.py`, `token_dispatcher.py`, `moe_layer.py` |
 
 ## Gaps found in the code
 
@@ -525,13 +526,122 @@ bash deliverance/scripts/run_moe_inference.sh \
 Metrics, in priority order: layer makespan, overlap, end-to-end time, TTFT. Comparisons are
 unpaired, so compare distributions bucketed by token count, not single runs.
 
+## Step 9: Size-based fallback to the stock path
+
+Small layers lose with the decomposed path, mostly decode steps. In the standalone benchmark
+(`/home/ez/pdd_test`, rawx run on traced Mixtral-8x22B matrices), `decomposed_t0`/`t512` cross the
+stock alltoallv at about 26-48 MiB of total demand for sparse matrices, and 88-176 MiB for dense
+ones. Below that, it is up to 2.3x slower. So each layer decides, from `D`, which path to take.
+
+### Rule
+
+```text
+S = size(D, metric) in bytes
+S >= moe_decomposed_thresh  ->  decomposed path (schedule, P2P matchings, pipelined experts)
+S <  moe_decomposed_thresh  ->  stock path (one alltoallv, one expert call, one alltoallv)
+```
+
+Metrics (`moe_decomposed_thresh_metric`), with row bytes = hidden size x element size of the
+dispatched tokens:
+
+| Metric | S | Notes |
+| --- | --- | --- |
+| `total` (default) | `D.sum()` x row bytes, diagonal (local tokens) included | Same quantity as the benchmark's x-axis |
+| `max_port` | max over ranks of max(off-diagonal row sum, off-diagonal column sum) x row bytes | The busiest GPU's send or receive volume |
+
+> [!NOTE]
+> **Under investigation: which metric.** Measured on one benchmark run: the total-demand crossover
+> spans 26-176 MiB across matrix shapes, while `max_port` at the crossover spans about 17-28 MiB.
+> At 64 MiB total, dense shapes run 1.1-1.5x slower than stock until about 100-160 MiB. Both
+> metrics are selectable so end-to-end runs can compare them. See the notes, "Fallback threshold".
+
+### Config
+
+```python
+moe_decomposed_thresh: int = 64 * 2**20            # bytes; 0 = always decomposed
+moe_decomposed_thresh_metric: Literal['total', 'max_port'] = 'total'
+```
+
+Flags: `--moe-decomposed-thresh`, `--moe-decomposed-thresh-metric`. Validation: the threshold is
+`>= 0`.
+
+### Where the decision is made
+
+In `MoEDecomposedAlltoAllDispatcher.dispatch_preprocess`, as early as `D` is on the CPU:
+
+1. stock metadata and permute (both paths need it)
+2. the existing DtoH copy and sync (`D` rides in the same copy; no new sync)
+3. **decide**: compute `S`, set `use_decomposed`
+4. only on the decomposed path: `_build_schedule()`
+
+`D` cannot reach the CPU earlier without a new sync, so this is the earliest point. Nothing done
+before it is wasted on the stock path: it skips the CPU decomposition (about 100-260 us), the
+receive buffers, the local-chunk copy and every P2P call.
+
+`MoELayer.forward` takes the decomposed branch only when `use_decomposed` is set. Otherwise it runs
+the unchanged stock branch, `dispatch` -> `routed_experts_compute` -> `combine`, through the
+methods the dispatcher inherits. That branch re-enters the sync at `before_ep_alltoall`, but only
+to `synchronize()` an event that has already completed. No copy is re-issued: the copies happen at
+`before_permutation_1`, without CUDA graphs.
+
+### Every rank must take the same path
+
+If one rank calls the stock alltoallv while another posts P2P, both hang. `S` is computed from `D`,
+which is identical on every rank after the count all-gather, so every rank decides the same way. A
+rank-local quantity (for example this rank's own send bytes) must never be used.
+
+### Timing
+
+On the stock path, the timing row's `path` reads `MoEDecomposedAlltoAllDispatcher:stock` and
+`schedule_cpu_us` is null. The intervals are stock, so `plot_moe_timeline.py` draws the one-lane
+stock view.
+
+### Check
+
+- Existing decomposed tests pin `thresh = 0`: their inputs are a few KiB, and with the default
+  they would silently test the stock path.
+- New tests:
+  - threshold above `S`: output bitwise equal to stock, no schedule built
+  - threshold equal to `S`: decomposed path
+  - ranks with different token counts: every rank takes the same path
+  - both metrics give the expected `S` for a known `D`
+  - layers alternating between paths in one model: no hang, correct output
+
+```bash
+python -m torch.distributed.run --nproc-per-node 8 \
+  -m pytest -q -p no:cacheprovider tests/unit_tests/transformer/moe/test_decomposed_dispatcher.py
+python -m pytest -q -p no:cacheprovider tests/unit_tests/transformer/moe/test_decomposed_config.py
+
+# End to end: decode steps fall back, prefill layers above the threshold do not
+bash deliverance/scripts/run_moe_inference.sh \
+  --model mistralai/Mixtral-8x7B-v0.1 --dataset gsm8k --samples 4 --max-new-tokens 8 \
+  --dispatcher decomposed_alltoall --timing-dir local/moe-timing/$(date +%Y%m%d-%H%M%S) \
+  -- --moe-decomposed-thresh-metric total
+```
+
+**Status (2026-11-17): implemented, unit-tested; end-to-end run not done yet.**
+
+- Config: `moe_decomposed_thresh`, `moe_decomposed_thresh_metric`, with validation. Flags parse
+  (`--moe-decomposed-thresh 1048576 --moe-decomposed-thresh-metric max_port`; defaults 67108864 /
+  `total`).
+- Dispatcher: `dispatch_preprocess` builds `demand` and `tokens_per_src_expert` (moved out of
+  `_build_schedule_impl`), sets `demand_bytes` and `use_decomposed`, and builds the schedule only on
+  the decomposed path. `dispatch_compute_combine` asserts `use_decomposed`. `schedule_cpu_us` no
+  longer includes building `demand`, a few numpy ops.
+- `MoELayer.forward`: stock branch when `use_decomposed` is false; timing `path` gets `:stock`.
+- Tests: `test_decomposed_config.py` 23 passed. `test_decomposed_dispatcher.py` on 8 GPUs, 50
+  passed; this includes the new threshold tests (both metrics, the boundary, same decision on every
+  rank, bitwise stock fallback with `dispatch_compute_combine` never called, alternating paths).
+  Regression (`test_moe_layer.py` + `test_a2a_token_dispatcher.py`, 8 GPUs): 104 passed, 12
+  skipped, the same as before.
+
 ## Later
 
 - Training: a custom `autograd.Function` that replays the schedule in reverse (notes,
   "Training (later)").
 - Optimisation backlog in the notes: Johnson's rule ordering, local chunk without copies,
   send and receive decoupled across matchings, merging small
-  matchings, adaptive fallback for small decode steps, topology-weighted `W`.
+  matchings, topology-weighted `W`. The adaptive fallback is step 9.
 - TP > 1.
 - An end-to-end run with E > 1 (e.g. Mixtral at EP=4, which needs its own checkpoint conversion,
   or a model with more experts).
