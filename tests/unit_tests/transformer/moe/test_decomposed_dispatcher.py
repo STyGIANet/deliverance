@@ -93,6 +93,9 @@ class TestP2PMatchingAssumptions:
             moe_token_dispatcher_type="decomposed_alltoall",
         )
         dispatcher = container.moe_layer.token_dispatcher
+        # The warm-up normally runs at the first decomposed forward; this test uses the
+        # communicators directly, so warm up explicitly. Collective: every EP rank calls it.
+        dispatcher._maybe_warm_up_p2p()
         if torch.distributed.get_rank() < 2:
             result = _reversed_receive_trial(dispatcher.dispatch_group, dispatcher.combine_group)
             if result is not None:
@@ -326,6 +329,45 @@ class TestDecomposedDispatcherForward:
             torch.cuda.synchronize()
             assert dispatcher.use_decomposed == decomposed
             torch.testing.assert_close(actual, expected)
+
+    def test_p2p_warm_up_at_first_decomposed_forward(self):
+        """The P2P warm-up runs once, at the first forward that takes the decomposed path: not in
+        __init__, not on stock-path forwards, and not again afterwards."""
+        expected, _ = self._compare(1, 0, False, lambda rank: 16 * (rank + 1))
+        dispatcher = self.dispatcher
+        key = tuple(dispatcher.ep_global_ranks)
+        # Earlier forwards (here and in earlier tests) already warmed up; make it pending again.
+        # Warming up twice is harmless: it only exchanges one element per pair.
+        MoEDecomposedAlltoAllDispatcher._p2p_warm_up_pending.add(key)
+
+        warm_up = MoEDecomposedAlltoAllDispatcher._warm_up_p2p
+        calls = []
+
+        def spy(group, ranks):
+            calls.append(group)
+            warm_up(group, ranks)
+
+        MoEDecomposedAlltoAllDispatcher._warm_up_p2p = staticmethod(spy)
+        try:
+            for thresh, decomposed, expected_calls in (
+                (2**62, False, []),  # stock path: no P2P, so no warm-up yet
+                (0, True, [dispatcher.dispatch_group, dispatcher.combine_group]),
+                (0, True, []),  # already warmed up
+            ):
+                calls.clear()
+                dispatcher.thresh = thresh
+                with torch.no_grad():
+                    actual, _ = self.decomposed_layer(self.hidden_states)
+                torch.cuda.synchronize()
+                assert dispatcher.use_decomposed == decomposed
+                assert calls == expected_calls
+                assert (key in MoEDecomposedAlltoAllDispatcher._p2p_warm_up_pending) == (
+                    not decomposed
+                )
+                torch.testing.assert_close(actual, expected)
+        finally:
+            # A key left pending is safe: the next decomposed forward warms up.
+            MoEDecomposedAlltoAllDispatcher._warm_up_p2p = staticmethod(warm_up)
 
     @pytest.mark.parametrize("moe_grouped_gemm", [False, True])
     @pytest.mark.parametrize("num_local_experts", [1, 2, 4])

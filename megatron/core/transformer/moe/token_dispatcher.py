@@ -972,6 +972,9 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
     # Dispatch and combine use separate communicators: they run on different streams, and ops on
     # a shared communicator could be issued in different orders on different ranks.
     _comm_groups = {}
+    # EP groups (keyed like _comm_groups) whose P2P connections are not warmed up yet. The warm-up
+    # runs at the first decomposed forward (_maybe_warm_up_p2p), not in __init__.
+    _p2p_warm_up_pending = set()
     dispatch_stream = None
     compute_stream = None
     combine_stream = None
@@ -1050,19 +1053,37 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
             # The all-reduce sets up collective connections only. NCCL sets up each P2P connection
             # on first use, and that setup blocks the host until the peer sets up the same pair
             # on the same communicator: ranks that first touch the two communicators in
-            # different orders hang. Connect every directed pair now, in one fixed order.
-            for group in groups:
-                cls._warm_up_p2p(group, list(ranks))
+            # different orders hang. _maybe_warm_up_p2p() connects every directed pair in one
+            # fixed order before the first matching. It runs at the first decomposed forward
+            # rather than here so the cost lands in the timed run, as the stock alltoall's lazy
+            # connection setup does; ideally it would run here.
             torch.cuda.synchronize()
             cls._comm_groups[key] = groups
+            cls._p2p_warm_up_pending.add(key)
         return cls._comm_groups[key]
+
+    def _maybe_warm_up_p2p(self, timing: Optional[LayerTimingRecord] = None) -> None:
+        """Connect every directed pair of both communicators, once per EP group.
+
+        Called by dispatch_compute_combine() before the first matching. Every EP rank takes the
+        decomposed path in the same layer forward (the decision comes from the same demand
+        matrix), so every rank warms up at the same point and in the same order. Recorded as a
+        dispatch interval: the stock path pays its connection setup inside its first alltoall.
+        """
+        key = tuple(self.ep_global_ranks)
+        if key not in self._p2p_warm_up_pending:
+            return
+        with moe_phase(timing, "dispatch"):
+            for group in (self.dispatch_group, self.combine_group):
+                self._warm_up_p2p(group, list(self.ep_global_ranks))
+        self._p2p_warm_up_pending.discard(key)
 
     @staticmethod
     def _warm_up_p2p(group, ranks: List[int]) -> None:
         """Exchange one element with every peer: shift s pairs each rank with r + s and r - s.
 
         Each shift is one grouped send + receive (no cyclic wait), issued in the same order on
-        every rank, so all n * (n - 1) directed connections exist before the first forward.
+        every rank, so all n * (n - 1) directed connections exist before the first matching.
         """
         n = len(ranks)
         me = ranks.index(torch.distributed.get_rank())
@@ -1261,6 +1282,8 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
             "dispatch_compute_combine() called for a forward that dispatch_preprocess() sent to "
             "the stock path"
         )
+        # First decomposed forward only: connect the P2P pairs before any matching.
+        self._maybe_warm_up_p2p(timing)
         me = self.ep_rank
         main = torch.cuda.current_stream()
         total_recv = self.recv_offsets[-1] + self.recv_counts[-1]

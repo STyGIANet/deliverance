@@ -342,6 +342,11 @@ Code (`token_dispatcher.py`, `moe_layer.py`):
   and shared by all MoE layers. They use `new_group(..., use_local_synchronization=True)`, so only
   EP members call it, and each is initialised eagerly with a tiny all-reduce. The three streams
   are class-level, like the stock `cuda_dtoh_stream`.
+  - **P2P warm-up (2026-11-22):** `_warm_up_p2p` now runs at the first decomposed forward
+    (`_maybe_warm_up_p2p`, once per EP group, recorded as a `dispatch` interval), not in
+    `__init__`. Moved out of `__init__` to make comparison with base Megatron more fair.
+    Ideally, would be in `__init__`. See the notes, System flags, "P2P connections are set up
+    on first use".
 - **`_p2p()`.** One `batch_isend_irecv` per matching, with each op posted by its own count, no
   call when the list is empty, and `work.wait()` on the issuing stream. Peers are given as global
   ranks.

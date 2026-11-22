@@ -173,12 +173,23 @@ Implementation plan: [decomposed-a2a-plan.md](decomposed-a2a-plan.md).
   hung. Before the fix, the dispatcher was safe only because every rank first touches each pair
   in the same schedule order. It was fragile, and connection setup landed inside the timed
   region. Two ways out:
-  1. **Chosen: warm up every directed pair in `__init__`** (`_warm_up_p2p`). For each
+  1. **Chosen: warm up every directed pair before the first matching** (`_warm_up_p2p`). For each
      communicator, shifts s = 1…n−1, each one grouped send to r+s + receive from r−s, in the same
      order on every rank. Verified 2026-11-01. With the warm-up patched out,
      `test_warm_up_allows_any_first_use_order` hangs (killed at 120 s); with it, it passes. The
      full suite passes (199 passed, 12 skipped), and an end-to-end Mixtral run, where
      communicators come from `ncclCommSplit`, gives tokens identical to stock.
+     - **Where it runs (2026-11-22):** at the first decomposed forward
+       (`_maybe_warm_up_p2p`, called at the start of `dispatch_compute_combine`), once per EP
+       group, recorded as a `dispatch` interval. Moved out of `__init__` to make comparison with
+       base Megatron more fair. Ideally, would be in `__init__`. The stock alltoall sets up its
+       P2P connections lazily inside its first call, in the timed run, so the decomposed path
+       now pays its connection setup in the timed run too. The eager all-reduce stays in
+       `__init__`: it creates the communicators on every rank and sets up collective
+       connections only, which neither path uses for its P2P traffic. Every rank reaches the
+       warm-up in the same layer forward (the path decision comes from the same `D`), so the
+       fixed order still holds. In a dynamic run whose first layers fall back to stock, it runs
+       at the first decomposed layer.
   2. **Alternative: `NCCL_RUNTIME_CONNECT=0`**, so NCCL connects all peers when the communicator
      is created. No code needed, but it depends on the NCCL version (the variable must exist and
      behave this way in the installed NCCL) and on the environment of every launch. Forgetting it
