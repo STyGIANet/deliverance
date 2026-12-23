@@ -114,7 +114,7 @@ def main():
     parser.add_argument("-o", "--out-dir", help="output directory (default: the timing dir)")
     parser.add_argument(
         "--prefix", default="timeline",
-        help="output file name prefix: <prefix>_step<S>_layer<L>.png (default: timeline)",
+        help="output file name prefix: <prefix>-step<S>-layer<L>.png (default: timeline)",
     )
     args = parser.parse_args()
 
@@ -151,7 +151,7 @@ def main():
             )
             fig.suptitle(f"step {step} · layer {layer}", x=0.01, ha="left", fontsize=12, color=TEXT)
             fig.tight_layout(rect=(0, 0, 1, 0.96))
-            path = os.path.join(out_dir, f"{args.prefix}_step{step}_layer{layer}.png")
+            path = os.path.join(out_dir, f"{args.prefix}-step{step}-layer{layer}.png")
             fig.savefig(path, dpi=130)
             plt.close(fig)
             print(path)

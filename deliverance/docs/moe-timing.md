@@ -94,8 +94,34 @@ python deliverance/scripts/plot_moe_timeline.py local/moe-timing/<run> --step 0 
 
 - `--zoom` crops each rank to its own first-dispatch .. last-combine window.
 - `--xlim` applies one window to every rank, but rank clocks differ.
-- Output goes to `<out-dir>/<prefix>_step<S>_layer<L>.png`. `-o` defaults to the timing
+- Output goes to `<out-dir>/<prefix>-step<S>-layer<L>.png`. `-o` defaults to the timing
   directory and `--prefix` to `timeline`.
+
+### Compare runs layer by layer
+
+Line plots of several runs on one graph. Put the runs to compare under one group directory, one
+subdirectory per run; the subdirectory name is the legend label. Symlinks avoid copying:
+
+```bash
+mkdir -p results/A
+ln -s ../e2e2-stock results/A/stock
+ln -s ../e2e2-thresh64m-r2 "results/A/thresh 64 MiB"
+ln -s ../e2e2-thresh0-r2 "results/A/thresh 0 MiB"
+
+python deliverance/scripts/plot_moe_layer_lines.py results/A --step 0
+python deliverance/scripts/plot_moe_layer_lines.py results/A --step 0 9 -o local/plots --prefix A
+```
+
+- Two PNGs per step:
+  - `<prefix>-step<S>-layers.png`: per MoE layer, the slowest rank's layer makespan (log y).
+  - `<prefix>-step<S>-cumulative.png`: the same values summed over layers.
+- Makespan is the one `analyse_moe_timing.py` uses (route start to post end). MoE layers only,
+  not wall clock.
+- Runs are ordered (and coloured) alphabetically by name. At most 5 runs per figure: beyond
+  that, no validated colour set keeps every pair of crossing lines distinguishable.
+- `-o` defaults to the group directory and `--prefix` to its name.
+- Subdirectories without `rank*.jsonl` are skipped with a warning. A step missing from any run
+  is an error.
 
 ### Smoke test (unit tests)
 
