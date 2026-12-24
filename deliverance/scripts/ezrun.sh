@@ -22,6 +22,7 @@ Values (environment variable: default):
   THRESH       67108864       (--moe-decomposed-thresh, bytes; decomposed only)
   COALESCE     0              (--moe-decomposed-coalesce-tokens; decomposed only)
   WARMUP       0              1 = untimed prefill warmup before the run (--prefill-warmup)
+  EXTRA_ARGS   (empty)        extra Megatron flags, space-separated (e.g. --moe-grouped-gemm)
   PREFIX       <DATASET>_<DISPATCHER>
   TIMING_DIR   results/<PREFIX>
   PLOT_DIR     <TIMING_DIR>/plots
@@ -45,6 +46,7 @@ MAX_TOKENS=${MAX_TOKENS:-128}
 THRESH=${THRESH:-$((64 * 2**20))}
 COALESCE=${COALESCE:-0}
 WARMUP=${WARMUP:-0}
+EXTRA_ARGS=${EXTRA_ARGS:-}
 
 # ask VAR "Label": prompt with the current value as default.
 ask() {
@@ -79,6 +81,9 @@ if [[ $DISPATCHER == decomposed_alltoall ]]; then
     megatron_args+=(--moe-decomposed-thresh "$THRESH"
                     --moe-decomposed-coalesce-tokens "$COALESCE")
 fi
+# Word-split on purpose: EXTRA_ARGS holds plain flags without spaces inside values.
+read -ra extra <<< "$EXTRA_ARGS"
+megatron_args+=("${extra[@]}")
 
 cat <<EOF
 Dispatcher : $DISPATCHER

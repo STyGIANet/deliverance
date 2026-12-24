@@ -118,6 +118,7 @@ if [[ "${ADVENT}" == "1" ]]; then
 	export DEPOT="/depot/deliverance/"
 	export DELIVERANCE_MODEL_ROOT="/depot/shared/megatron-checkpoints"
 	export DELIVERANCE_CKPT_ROOT="/depot/shared/megatron-checkpoints"
+	export DELIVERANCE_BRIDGE_VENV="/depot/deliverance/venvs/bridge"
 	export DELIVERANCE_DATASET_ROOT="/depot/shared/datasets/moe-inference-datasets"
 	export HF_HOME="${HF_HOME:-/depot/shared/.cache/huggingface}"
 	export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
@@ -128,10 +129,12 @@ if [[ "${ADVENT}" == "1" ]]; then
 		cat >> .venv/bin/activate <<'EOT'
 export ADVENT=1
 export DEPOT="/depot/deliverance/"
-# Megatron checkpoints: run_moe_inference.sh reads DELIVERANCE_MODEL_ROOT,
-# prepare_checkpoint.sh reads DELIVERANCE_CKPT_ROOT.
+# Megatron checkpoints: run_moe_inference.sh and model_setup.py read DELIVERANCE_CKPT_ROOT
+# (DELIVERANCE_MODEL_ROOT is the older name, still read as a fallback).
 export DELIVERANCE_MODEL_ROOT="/depot/shared/megatron-checkpoints"
 export DELIVERANCE_CKPT_ROOT="/depot/shared/megatron-checkpoints"
+# Megatron-Bridge venv (transformers 5) used by model_setup.py for "bridge" conversions.
+export DELIVERANCE_BRIDGE_VENV="/depot/deliverance/venvs/bridge"
 export DELIVERANCE_DATASET_ROOT="/depot/shared/datasets/moe-inference-datasets"
 # Also set in /etc/profile.d/huggingface.sh, which non-login shells skip.
 export HF_HOME="${HF_HOME:-/depot/shared/.cache/huggingface}"

@@ -1,0 +1,9 @@
+# Mixtral 8x7B. tools/checkpoint has the only HF loader for it (Megatron-Bridge 0.7.0 has no
+# Mixtral bridge), so it converts to a legacy checkpoint that stores its own Megatron args:
+# megatron_args stays empty and the launcher passes --use-checkpoint-args.
+hf_repo = "mistralai/Mixtral-8x7B-v0.1"
+converter = "tools_checkpoint"
+architecture = "MixtralForCausalLM"
+tokenizer_type = "Llama2Tokenizer"
+megatron_args = []
+hf_include = ["*.json", "*.safetensors", "tokenizer.model"]

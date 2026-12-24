@@ -11,6 +11,10 @@ The source is a Hugging Face repo ID (resolved through the HF cache, $HF_HOME) o
 directory. The output is a torch_dist checkpoint, which Megatron reshards when loading, so one
 conversion serves every tp/pp/ep layout.
 
+Gradient accumulation fusion is switched off for every model (see
+_disable_gradient_accumulation_fusion). It is a training-only option: the converted weights do
+not depend on it.
+
 Megatron-Bridge 0.7.0 dropped its DeepSeek-V2 bridge. Importing this script registers the
 v0.6.0 bridge again (below; changes are marked); its weight mappings
 (megatron.bridge.models.deepseek.common) are identical in both versions.
@@ -22,6 +26,7 @@ import sys
 from functools import partial
 
 import torch
+
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
@@ -75,9 +80,7 @@ class DeepSeekV2Bridge(MegatronModelBridge):
         provider.moe_permute_fusion = True
 
         provider.apply_rope_fusion = False
-        # Changed from v0.6.0 (True): a training-only fusion that needs APEX's CUDA extension,
-        # which is not installed, and it plays no part in converting weights.
-        provider.gradient_accumulation_fusion = False
+        provider.gradient_accumulation_fusion = True  # switched off for all models, see below
         provider.bias_activation_fusion = True
         provider.bias_dropout_fusion = True
         provider.cross_entropy_fusion_impl = "te"
@@ -106,6 +109,33 @@ class DeepSeekV2Bridge(MegatronModelBridge):
 # --- end of v0.6.0 bridge -----------------------------------------------------------------
 
 
+def _disable_gradient_accumulation_fusion() -> None:
+    """Switch off gradient accumulation fusion in every config Bridge builds for conversion.
+
+    Bridge 0.7.0 turns it on whenever TransformerEngine imports
+    (megatron.bridge.utils.fusions.can_enable_gradient_accumulation_fusion), but the fork's core
+    also builds non-TE ColumnParallelLinear layers (the output layer), which require APEX's
+    fused_weight_gradient_mlp_cuda for it (megatron/core/tensor_parallel/layers.py) and fail at
+    construction without it. The fusion only affects the backward pass, so it plays no part in
+    converting weights. Patched here rather than in Bridge or core.
+    """
+    to_provider = AutoBridge.to_megatron_provider
+    get_model_config = AutoBridge.get_model_config
+
+    def provider_without_fusion(self, *args, **kwargs):
+        provider = to_provider(self, *args, **kwargs)
+        provider.gradient_accumulation_fusion = False
+        return provider
+
+    def model_config_without_fusion(self, *args, **kwargs):
+        model_config = get_model_config(self, *args, **kwargs)
+        model_config.transformer.gradient_accumulation_fusion = False
+        return model_config
+
+    AutoBridge.to_megatron_provider = provider_without_fusion
+    AutoBridge.get_model_config = model_config_without_fusion
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("source", help="Hugging Face repo ID or local HF checkpoint directory")
@@ -120,6 +150,7 @@ def main() -> int:
         print(f"Error: {args.out} already exists", file=sys.stderr)
         return 2
 
+    _disable_gradient_accumulation_fusion()
     AutoBridge.import_ckpt(args.source, args.out, torch_dtype=getattr(torch, args.dtype))
     print(f"Saved {args.out}")
     return 0

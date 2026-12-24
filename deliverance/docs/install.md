@@ -5,8 +5,9 @@ Our work is based on the 26.08 tag of Megatron with cuda13.
 If using stygianet advent machine, prepend `ADVENT=1` for additional ease of access such as the defined variables:
 ```
 DEPOT = /depot/deliverance/
-DELIVERANCE_MODEL_ROOT = /depot/shared/megatron-checkpoints   # read by run_moe_inference.sh
-DELIVERANCE_CKPT_ROOT = /depot/shared/megatron-checkpoints    # read by prepare_checkpoint.sh
+DELIVERANCE_CKPT_ROOT = /depot/shared/megatron-checkpoints    # checkpoint root (run_moe_inference.sh, model_setup.py)
+DELIVERANCE_MODEL_ROOT = /depot/shared/megatron-checkpoints   # older name, read if DELIVERANCE_CKPT_ROOT is unset
+DELIVERANCE_BRIDGE_VENV = /depot/deliverance/venvs/bridge     # Megatron-Bridge venv for "bridge" conversions
 DELIVERANCE_DATASET_ROOT = /depot/shared/datasets/moe-inference-datasets
 HF_HOME = /depot/shared/.cache/huggingface                    # HF_HUB_CACHE, HF_DATASETS_CACHE below it
 ```

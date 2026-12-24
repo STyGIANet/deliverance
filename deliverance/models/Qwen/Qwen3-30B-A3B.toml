@@ -1,0 +1,44 @@
+# Qwen3-30B-A3B (bf16; the -FP8 snapshots are not handled: Bridge's Qwen3-MoE converter has no
+# FP8 dequantisation). Converted by Megatron-Bridge to torch_dist, which stores no Megatron args,
+# so the architecture comes from megatron_args.
+#
+# Source: examples/post_training/modelopt/conf/Qwen/Qwen3-30B-A3B.sh, architecture flags only
+# (dropped: --save-interval, --micro-batch-size, --bf16, --moe-aux-loss-coeff,
+# --moe-token-dispatcher-type, --moe-router-load-balancing-type, --tokenizer-type,
+# --sequence-parallel; the launcher owns or does not need them).
+# Added: --norm-epsilon 1e-6 from the model's config.json (rms_norm_eps); the preset omits it,
+# which would leave Megatron's default 1e-5.
+hf_repo = "Qwen/Qwen3-30B-A3B"
+converter = "bridge"
+architecture = "Qwen3MoeForCausalLM"
+tokenizer_type = "HuggingFaceTokenizer"
+megatron_args = [
+    "--no-masked-softmax-fusion",
+    "--disable-bias-linear",
+    "--untie-embeddings-and-output-weights",
+    "--position-embedding-type", "rope",
+    "--no-rope-fusion",
+    "--normalization", "RMSNorm",
+    "--norm-epsilon", "1e-6",
+    "--swiglu",
+    "--num-layers", "48",
+    "--hidden-size", "2048",
+    "--ffn-hidden-size", "6144",
+    "--num-attention-heads", "32",
+    "--group-query-attention",
+    "--num-query-groups", "4",
+    "--kv-channels", "128",
+    "--qk-layernorm",
+    "--num-experts", "128",
+    "--moe-ffn-hidden-size", "768",
+    "--moe-router-topk", "8",
+    "--moe-router-dtype", "fp32",
+    "--seq-length", "4096",
+    "--max-position-embeddings", "40960",
+    "--make-vocab-size-divisible-by", "1187",
+    "--use-mcore-models",
+    "--rotary-percent", "1.0",
+    "--rotary-base", "1000000",
+    "--no-bias-swiglu-fusion",
+]
+hf_include = ["*.json", "*.safetensors", "*.txt"]

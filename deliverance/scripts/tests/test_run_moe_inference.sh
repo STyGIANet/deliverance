@@ -123,12 +123,36 @@ make_legacy_checkpoint "$DELIVERANCE_CKPT_ROOT/mixtral-8x7b-v0.1-tp1-pp1-ep8" 1 
 expect_output "$DELIVERANCE_CKPT_ROOT/mixtral-8x7b-v0.1-tp1-pp1-ep8 (hf)" --model mistralai/Mixtral-8x7B-v0.1
 expect_error 'model not found: nope' --model nope
 
-# The sidecar written by prepare_checkpoint.sh supplies the tokenizer.
+# The old sidecar (deliverance_source.json, pre-model_setup.py) still supplies the tokenizer.
 printf 'tok\n' > "$fixtures_dir/tokenizer.model"
 printf '{"tokenizer_type": "Llama2Tokenizer", "tokenizer_model": "%s"}\n' "$fixtures_dir/tokenizer.model" \
   > "$DELIVERANCE_CKPT_ROOT/some-ckpt/deliverance_source.json"
 expect_output "--no-use-tokenizer-model-from-checkpoint-args --tokenizer-type Llama2Tokenizer --tokenizer-model $fixtures_dir/tokenizer.model" \
   --model some-ckpt
+
+# Bridge (torch_dist) checkpoints: args from the sidecar, strict load, no checkpoint args.
+export DELIVERANCE_MODEL_DESCRIPTORS="$fixtures_dir/models"
+mkdir -p "$DELIVERANCE_MODEL_DESCRIPTORS/org" "$fixtures_dir/hf-tok"
+cat > "$DELIVERANCE_MODEL_DESCRIPTORS/org/Bridged-1B.toml" <<'TOML'
+hf_repo = "org/Bridged-1B"
+converter = "bridge"
+architecture = "FooForCausalLM"
+tokenizer_type = "HuggingFaceTokenizer"
+megatron_args = ["--num-layers", "2", "--qk-layernorm"]
+TOML
+bridged="$DELIVERANCE_CKPT_ROOT/bridged-1b"
+mkdir -p "$bridged/iter_0000000"
+printf '0' > "$bridged/latest_checkpointed_iteration.txt"
+printf '{}\n' > "$bridged/iter_0000000/metadata.json"
+printf '{"converter": "bridge", "megatron_args": ["--num-layers", "2", "--qk-layernorm"], "tokenizer_type": "HuggingFaceTokenizer", "tokenizer_model": "%s"}\n' \
+  "$fixtures_dir/hf-tok" > "$bridged/deliverance_model.json"
+expect_output "$bridged (hf)" --model org/Bridged-1B
+expect_output "--load $bridged --auto-detect-ckpt-format" --model org/Bridged-1B
+expect_output "--dist-ckpt-strictness raise_all" --model org/Bridged-1B
+expect_output "--incoming-requests-per-sec -1 --num-layers 2 --qk-layernorm --no-use-tokenizer-model-from-checkpoint-args --tokenizer-type HuggingFaceTokenizer --tokenizer-model $fixtures_dir/hf-tok" \
+  --model org/Bridged-1B --ep 4
+expect_error 'no descriptor for org/Unknown' --model org/Unknown
+unset DELIVERANCE_MODEL_DESCRIPTORS
 
 # Pinned settings, timing and pass-through.
 expect_output "--moe-token-dispatcher-type allgather --transformer-impl transformer_engine" \

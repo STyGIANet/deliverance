@@ -12,10 +12,18 @@ Run it like the upstream script, from the repository root (run_moe_inference.sh 
 --prefill-warmup: before the timed run, prefill the same prompts (one generated token) in a
 separate, throw-away engine session with MoE phase timing paused. See
 deliverance/docs/moe-timing.md, "Prefill warmup".
+
+Strict legacy loads: Megatron's legacy (torch format) checkpoint loader retries a failed strict
+load non-strictly, printing "load_return: ..." and leaving any parameter the checkpoint lacks at
+its random initial value. The wrapper replaces megatron.inference.utils.load_checkpoint with a
+version that aborts when that happens. torch_dist loads are made strict by the launcher instead
+(--dist-ckpt-strictness raise_all). See deliverance/docs/moe-inference.md, "Strict loading".
 """
 
+import contextlib
 import dataclasses
 import gc
+import io
 import os
 import sys
 
@@ -27,6 +35,7 @@ sys.path.insert(
 )
 
 import examples.inference.offline_inference as base
+import megatron.inference.utils as inference_utils
 from examples.inference.utils import get_curr_time
 from megatron.core.inference.apis import MegatronLLM
 from megatron.core.transformer.moe.moe_timing import set_moe_phase_timing_enabled
@@ -34,9 +43,50 @@ from megatron.core.transformer.moe.moe_timing import set_moe_phase_timing_enable
 # Fail at start-up, not silently without a warmup, if upstream renames what we replace.
 for _name in ("add_offline_inference_args", "_run_sync", "_run_async", "main"):
     assert hasattr(base, _name), f"upstream offline_inference.py no longer has {_name}()"
+assert hasattr(inference_utils, "load_checkpoint"), (
+    "megatron.inference.utils no longer imports load_checkpoint; the strict-load guard needs it"
+)
 _upstream_add_args = base.add_offline_inference_args
 _upstream_run_sync = base._run_sync
 _upstream_run_async = base._run_async
+
+
+# Printed by megatron/training/checkpointing.py (load_model_state_dict) when a strict legacy load
+# fails and is retried non-strictly.
+NON_STRICT_MARKER = "load_return:"
+
+
+class _Tee(io.TextIOBase):
+    """Writes through to a stream and keeps a copy."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.copy = io.StringIO()
+
+    def write(self, text):
+        self.stream.write(text)
+        self.copy.write(text)
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+
+def guard_strict_load(load_fn):
+    """Wrap a checkpoint-loading function so it raises if the load fell back to non-strict."""
+
+    def guarded(*args, **kwargs):
+        tee = _Tee(sys.stdout)
+        with contextlib.redirect_stdout(tee):
+            result = load_fn(*args, **kwargs)
+        if NON_STRICT_MARKER in tee.copy.getvalue():
+            raise RuntimeError(
+                "checkpoint load fell back to non-strict (see 'load_return:' above): some "
+                "parameters would keep their random initial values. Check the model args."
+            )
+        return result
+
+    return guarded
 
 
 def add_args(parser):
@@ -109,6 +159,7 @@ async def run_async(args, *rest):
 
 
 base.add_offline_inference_args = add_args
+inference_utils.load_checkpoint = guard_strict_load(inference_utils.load_checkpoint)
 base._run_sync = run_sync
 base._run_async = run_async
 

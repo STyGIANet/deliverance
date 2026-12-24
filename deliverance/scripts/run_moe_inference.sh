@@ -16,10 +16,10 @@ Required:
   --model MODEL           One of, in lookup order:
                             - a Megatron checkpoint directory path
                             - a checkpoint name under $DELIVERANCE_CKPT_ROOT
-                            - a Hugging Face repo ID (org/name): uses
-                              <ckpt_root>/<name>-tp<T>-pp<P>-ep<E>, downloading
-                              and converting it with prepare_checkpoint.sh first
-                              if it does not exist
+                            - a Hugging Face repo ID (org/name) with a descriptor
+                              in deliverance/models/: downloads and converts it
+                              first if the checkpoint does not exist (see
+                              deliverance/scripts/model_setup.py)
   --dataset PATH|NAME     JSONL prompt file; names resolve under $DELIVERANCE_DATASET_ROOT
 
 Parallelism:
@@ -32,8 +32,8 @@ Options:
   --dispatcher TYPE       MoE token dispatcher (default: alltoall)
   --timing-dir DIR        Enable MoE phase timing, writing rank*.jsonl to DIR
   --output PATH           Results JSON (default: local/moe-inference-results/<timestamp>.json)
-  --tokenizer-model PATH  Tokenizer file; defaults to the one recorded by
-                          prepare_checkpoint.sh, otherwise the checkpoint's own
+  --tokenizer-model PATH  Tokenizer file; defaults to the one recorded in the
+                          checkpoint's sidecar, otherwise the checkpoint's own
   --tokenizer-type TYPE   Tokenizer type for --tokenizer-model (default: Llama2Tokenizer)
   --precision bf16|fp16   Compute precision (default: bf16)
   --samples N             Use only the first N prompts
@@ -231,114 +231,39 @@ fi
 [[ -s "$dataset" ]] || die "dataset is empty: $dataset"
 dataset="$(realpath "$dataset")"
 
-# Resolve --model to a checkpoint directory, preparing it from HF if needed.
-model_source=""
-if [[ -d "$model_arg" ]]; then
-  model="$model_arg"
-  model_source=path
-elif [[ -d "$ckpt_root/$model_arg" ]]; then
-  model="$ckpt_root/$model_arg"
-  model_source=name
-elif [[ "$model_arg" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-  model_name="${model_arg##*/}"
-  model="$ckpt_root/${model_name,,}-tp$tp_size-pp$pp_size-ep$ep_size"
-  model_source=hf
-else
-  die "model not found: $model_arg (not a directory, not under $ckpt_root, not an org/name HF repo ID)"
-fi
+# Resolve --model to a checkpoint, downloading and converting it first when needed
+# (deliverance/scripts/model_setup.py; per-model settings in deliverance/models/).
+setup_json="$(mktemp)"
+trap 'rm -f -- "$setup_json"' EXIT
+setup_cmd=(
+  python "$repo_dir/deliverance/scripts/model_setup.py" ensure
+  --model "$model_arg" --tp "$tp_size" --pp "$pp_size" --ep "$ep_size"
+  --ckpt-root "$ckpt_root" --emit-json "$setup_json"
+)
+[[ -z "$tokenizer_model" ]] || setup_cmd+=(--tokenizer-model "$tokenizer_model")
+[[ -z "$tokenizer_type" ]] || setup_cmd+=(--tokenizer-type "$tokenizer_type")
+! "$dry_run" || setup_cmd+=(--dry-run)
+"${setup_cmd[@]}" || exit $?
 
-prepare_cmd=()
-if [[ "$model_source" == hf && ! -d "$model" ]]; then
-  prepare_cmd=(
-    "$repo_dir/deliverance/scripts/prepare_checkpoint.sh"
-    --hf-repo "$model_arg" --tp "$tp_size" --pp "$pp_size" --ep "$ep_size"
-  )
-  printf 'Checkpoint %s does not exist; preparing it from %s\n' "$model" "$model_arg"
-  if "$dry_run"; then
-    DELIVERANCE_CKPT_ROOT="$ckpt_root" "${prepare_cmd[@]}" --dry-run
-    printf '(dry run: skipping checks that need the converted checkpoint)\n'
-  else
-    DELIVERANCE_CKPT_ROOT="$ckpt_root" "${prepare_cmd[@]}"
-    [[ -d "$model" ]] || die "prepare_checkpoint.sh finished but $model does not exist"
-  fi
-fi
-
-if [[ -d "$model" ]]; then
-  if [[ -f "$model/config.json" ]] && compgen -G "$model/*.safetensors" >/dev/null; then
-    die "$model contains Hugging Face weights, not a Megatron checkpoint. Pass the HF repo ID instead to convert it."
-  fi
-  model="$(realpath "$model")"
-fi
-
-# Tokenizer: explicit flag, else the sidecar written by prepare_checkpoint.sh,
-# else whatever the checkpoint args recorded.
-source_json="$model/deliverance_source.json"
-if [[ -z "$tokenizer_model" && -s "$source_json" ]]; then
-  read -r tokenizer_type tokenizer_model < <(python - "$source_json" <<'EOF'
+# Fields, NUL-separated: checkpoint, source, format, tokenizer type, tokenizer model,
+# use-checkpoint-args, strictness, then the Megatron args.
+mapfile -d '' -t setup < <(python - "$setup_json" <<'EOF'
 import json, sys
-s = json.load(open(sys.argv[1]))
-print(s["tokenizer_type"], s["tokenizer_model"])
+r = json.load(open(sys.argv[1]))
+fields = [r["checkpoint"], r["source"], r["format"] or "", r["tokenizer_type"] or "",
+          r["tokenizer_model"] or "", "true" if r["use_checkpoint_args"] else "false",
+          r["dist_ckpt_strictness"], *r["megatron_args"]]
+sys.stdout.write("".join(f + "\0" for f in fields))
 EOF
-  )
-elif [[ -z "$tokenizer_model" && "$model_source" == hf ]] && "$dry_run"; then
-  tokenizer_type=Llama2Tokenizer
-  tokenizer_model="<hub snapshot of $model_arg>/tokenizer.model"
-fi
-if [[ -n "$tokenizer_model" && "$tokenizer_model" != \<* ]]; then
-  [[ -e "$tokenizer_model" ]] || die "tokenizer model not found: $tokenizer_model"
-  # -s: keep the readable hub snapshot path rather than its blobs/<hash> target.
-  tokenizer_model="$(realpath -s "$tokenizer_model")"
-fi
-
-# Inspect the checkpoint's directory names only; do not load multi-GB weights
-# here. A legacy checkpoint has one mp_rank_TT[_PPP][_EEE] directory per
-# model-parallel shard.
-checkpoint_format=""
-
-inspect_checkpoint() {
-  local tracker_file="$model/latest_checkpointed_iteration.txt"
-  local checkpoint_step checkpoint_dir shard tp pp ep found expected=0
-
-  [[ -f "$tracker_file" ]] || die "checkpoint tracker not found: $tracker_file"
-  checkpoint_step="$(< "$tracker_file")"
-
-  if [[ "$checkpoint_step" == release ]]; then
-    checkpoint_dir="$model/release"
-  elif [[ "$checkpoint_step" =~ ^[0-9]+$ ]]; then
-    printf -v checkpoint_dir '%s/iter_%07d' "$model" "$((10#$checkpoint_step))"
-  else
-    die "invalid checkpoint iteration in $tracker_file: $checkpoint_step"
-  fi
-  [[ -d "$checkpoint_dir" ]] || die "checkpoint iteration directory not found: $checkpoint_dir"
-
-  # Megatron's distributed checkpoints have metadata instead of mp_rank_* files
-  # and are resharded at load time.
-  if [[ -f "$checkpoint_dir/metadata.json" || -f "$checkpoint_dir/.metadata" ]]; then
-    checkpoint_format=distributed
-    return
-  fi
-
-  found="$(find "$checkpoint_dir" -mindepth 1 -maxdepth 1 -type d -name 'mp_rank_*' | wc -l)"
-  (( found > 0 )) || die "checkpoint format not recognized in $checkpoint_dir"
-
-  for ((tp = 0; tp < tp_size; tp++)); do
-    for ((pp = 0; pp < pp_size; pp++)); do
-      for ((ep = 0; ep < ep_size; ep++)); do
-        printf -v shard 'mp_rank_%02d' "$tp"
-        (( pp_size == 1 )) || printf -v shard '%s_%03d' "$shard" "$pp"
-        (( ep_size == 1 )) || printf -v shard '%s_%03d' "$shard" "$ep"
-        [[ -s "$checkpoint_dir/$shard/model_optim_rng.pt" ]] ||
-          die "checkpoint layout does not match TP=$tp_size PP=$pp_size EP=$ep_size: missing $shard ($found shard directories present); legacy checkpoints cannot be resharded while loading"
-        expected=$((expected + 1))
-      done
-    done
-  done
-  (( found == expected )) ||
-    die "checkpoint has $found shard directories but TP=$tp_size PP=$pp_size EP=$ep_size expects $expected"
-  checkpoint_format=legacy
-}
-
-[[ ! -d "$model" ]] || inspect_checkpoint
+)
+model="${setup[0]}"
+model_source="${setup[1]}"
+checkpoint_format="${setup[2]}"
+tokenizer_type="${setup[3]}"
+tokenizer_model="${setup[4]}"
+use_checkpoint_args="${setup[5]}"
+dist_ckpt_strictness="${setup[6]}"
+model_args=("${setup[@]:7}")
 
 if [[ -z "$output" ]]; then
   output="$repo_dir/local/moe-inference-results/$(date +%Y%m%d-%H%M%S)-$$.json"
@@ -354,12 +279,20 @@ if [[ -n "$timing_dir" ]]; then
   ! compgen -G "$timing_dir/rank*.jsonl" >/dev/null || die "timing directory already has rank files: $timing_dir"
 fi
 
+# Legacy checkpoints carry their architecture args; Bridge (torch_dist) checkpoints do not, so
+# theirs come from the descriptor via model_setup.py and are appended below.
+checkpoint_args=()
+if "$use_checkpoint_args"; then
+  checkpoint_args=(--use-checkpoint-args)
+fi
+
 cmd=(
   # Wrapper around examples/inference/offline_inference.py that adds --prefill-warmup.
   python -m torch.distributed.run --standalone "--nproc-per-node=$gpu_count"
   deliverance/scripts/offline_inference.py
   --load "$model"
-  --use-checkpoint-args --auto-detect-ckpt-format
+  "${checkpoint_args[@]}"
+  --auto-detect-ckpt-format
   --tensor-model-parallel-size "$tp_size"
   --pipeline-model-parallel-size "$pp_size"
   --expert-model-parallel-size "$ep_size"
@@ -368,7 +301,9 @@ cmd=(
   # Pinned so runs compare the same layer implementation; inference_optimized
   # would swap in a different MoE dispatch path.
   --transformer-impl transformer_engine
-  --dist-ckpt-strictness log_unexpected
+  # raise_all for torch_dist: a tensor missing from the checkpoint must not stay at its random
+  # initial value. Legacy loads are guarded in offline_inference.py instead.
+  --dist-ckpt-strictness "$dist_ckpt_strictness"
   "--$precision"
   --use-coordinator
   --prompt-file "$dataset"
@@ -378,6 +313,7 @@ cmd=(
   --inference-dynamic-batching-buffer-size-gb "$kv_cache_gb"
   --incoming-requests-per-sec -1
 )
+cmd+=("${model_args[@]}")
 if [[ -n "$samples" ]]; then
   cmd+=(--prompt-file-num-truncate "$samples")
 fi
@@ -388,7 +324,7 @@ if [[ -n "$tokenizer_model" ]]; then
   # Without this flag the checkpoint's tokenizer args override ours.
   cmd+=(
     --no-use-tokenizer-model-from-checkpoint-args
-    --tokenizer-type "${tokenizer_type:-Llama2Tokenizer}"
+    --tokenizer-type "$tokenizer_type"
     --tokenizer-model "$tokenizer_model"
   )
 fi
