@@ -77,8 +77,27 @@ makespan per layer, which shows where cold start sits. `--csv` writes one row pe
 - **Warmup vs prefill:** in an offline run every prompt arrives at t = 0, so step 0 is the *only*
   prefill step, and its first layers carry the cold start (Mixtral EP=8: layer 1 of step 0 took
   1.3 s vs ~32 ms warm). The default `--warmup 5` therefore leaves no prefill samples, and
-  `--warmup 0` keeps prefill with the cold start included (use p50 or `--per-layer`). Doing a
-  warmup `generate` inside `offline_inference.py` would remove this trade-off. Not done yet.
+  `--warmup 0` keeps prefill with the cold start included (use p50 or `--per-layer`). To remove
+  the cold start instead, run with a prefill warmup (next item).
+- **Prefill warmup (`--prefill-warmup`):** `run_moe_inference.sh --prefill-warmup` (ezrun.sh:
+  `WARMUP=1`, the default in run_experiments.sh) passes it on to
+  `deliverance/scripts/offline_inference.py`, a wrapper around upstream's
+  `examples/inference/offline_inference.py` (left unmodified). Before the timed run, it prefills
+  the same prompts (one generated token) in a separate, throw-away engine session, with MoE phase
+  timing paused. A separate session because with `--use-coordinator`
+  only rank 0 calls `generate()`; the other ranks only learn the warmup is over when the session
+  ends, which is where every rank resumes timing. So `rank*.jsonl` holds only the timed run and
+  step 0 is a warm prefill: NCCL connections (stock alltoall and the decomposed P2P warm-up),
+  kernel caches and the allocator are already set up. Prefix caching must stay off (default),
+  or the timed run would reuse the warmup's KV cache. The first decode step (step 1) stays partly
+  cold: decode shapes differ from prefill. Mixtral EP=8, longbench_qasper, thresh 0 MiB:
+
+  | Step 0, slowest rank | Layer 1 | Layer 2 | Layers 3-32 | Total |
+  | --- | --- | --- | --- | --- |
+  | cold (no warmup) | 1445 ms | 90 ms | 605 ms | 2140 ms |
+  | `--prefill-warmup` | 24 ms | 19 ms | 583 ms | 625 ms |
+
+  Step 1 drops from 746 ms to 643 ms (steady decode is about 366 ms).
 
 ### Plot a timeline
 
@@ -315,8 +334,8 @@ Observed in the first real run (TP=4, EP=1):
       with `test_decomposed_config.py`: 79 passed, 8 skipped, 0 failed on every rank.
 - [x] Offline analysis script: metrics table (`analyse_moe_timing.py`).
 - [ ] Compute cost curve (`compute[b]` duration vs tokens), once the decomposed path exists.
-- [ ] Decide on a real warmup in `offline_inference.py` (throw-away `generate`, record warmup step
-      count) so prefill can be measured without cold start.
+- [x] Decide on a real warmup around `offline_inference.py` so prefill can be measured without cold
+      start. 2026-12-23: `--prefill-warmup` (also on the launcher), untimed separate engine session.
 - [ ] Validate against an Nsight Systems trace on a few steps.
 - [ ] Overhead check: stock path with timing on vs off.
 

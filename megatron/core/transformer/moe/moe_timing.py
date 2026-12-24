@@ -187,11 +187,26 @@ class MoEPhaseTimer:
 
 _timer: Optional[MoEPhaseTimer] = None
 _timer_checked = False
+_enabled = True
+
+
+def set_moe_phase_timing_enabled(enabled: bool) -> None:
+    """Pause or resume timing, e.g. around a throw-away warmup.
+
+    Disabling only works before the timer exists: while disabled it is not created, so the first
+    timed forward after re-enabling is step 0. Every rank must call this at the same point.
+    """
+    global _enabled
+    assert enabled or _timer is None, "cannot pause MoE phase timing once it has started"
+    _enabled = enabled
 
 
 def get_moe_phase_timer() -> Optional[MoEPhaseTimer]:
-    """Return the process-wide timer, or None if ``MOE_PHASE_TIMING_DIR`` is unset."""
+    """Return the process-wide timer, or None if ``MOE_PHASE_TIMING_DIR`` is unset or timing is
+    paused (set_moe_phase_timing_enabled)."""
     global _timer, _timer_checked
+    if not _enabled:
+        return None
     if not _timer_checked:
         _timer_checked = True
         out_dir = os.environ.get(MOE_PHASE_TIMING_ENV)

@@ -528,8 +528,10 @@ bash deliverance/scripts/run_moe_inference.sh \
   -- --moe-decomposed-coalesce-tokens 512
 ```
 
-Metrics, in priority order: layer makespan, overlap, end-to-end time, TTFT. Comparisons are
-unpaired, so compare distributions bucketed by token count, not single runs.
+Metrics, in priority order: layer makespan, overlap, end-to-end time, TTFT. Offline step-0
+comparisons are paired (same prompt-to-rank assignment; see the notes, "Step-0 comparisons are
+paired"); other steps and online runs are not, so compare those as distributions bucketed by
+token count.
 
 ## Step 9: Size-based fallback to the stock path
 

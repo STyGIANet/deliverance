@@ -8,8 +8,8 @@ set -euo pipefail
 #   runs/<PREFIX>/<model>/<dataset>/<label>/rank*.jsonl   (+ plots/ with per-run timelines)
 #   runs/<PREFIX>/<model>/<dataset>/<PREFIX>-<model>-<dataset>-step0-{layers,cumulative}.png
 # File names use "-" between fields and "_" inside them (a "-" in PREFIX becomes "_").
-# Other ezrun.sh settings (MAX_TOKENS, COALESCE) come from the environment and apply to every
-# run; MODEL and DATASET are set here.
+# Other ezrun.sh settings (MAX_TOKENS, COALESCE, WARMUP) come from the environment and apply to
+# every run; WARMUP defaults to 1 here (untimed prefill warmup). MODEL and DATASET are set here.
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX=${1:-exp_$(date +%Y%m%d_%H%M%S)}
@@ -62,7 +62,7 @@ for m in "${!model_tags[@]}"; do
             n=$((n + 1))
             echo "=== [$n/$total] $model $ds $label"
             # shellcheck disable=SC2086  # overrides are intentionally word-split
-            env ${overrides[$i]} MODEL="${model_args[$m]}" DATASET="$ds" \
+            env WARMUP="${WARMUP:-1}" ${overrides[$i]} MODEL="${model_args[$m]}" DATASET="$ds" \
                 TIMING_DIR="$group/$label" PREFIX="${model}-${ds}-${label// /_}" \
                 bash "$here/ezrun.sh"
         done

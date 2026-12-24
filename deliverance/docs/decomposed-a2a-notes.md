@@ -190,12 +190,34 @@ Implementation plan: [decomposed-a2a-plan.md](decomposed-a2a-plan.md).
        warm-up in the same layer forward (the path decision comes from the same `D`), so the
        fixed order still holds. In a dynamic run whose first layers fall back to stock, it runs
        at the first decomposed layer.
-  2. **Alternative: `NCCL_RUNTIME_CONNECT=0`**, so NCCL connects all peers when the communicator
-     is created. No code needed, but it depends on the NCCL version (the variable must exist and
-     behave this way in the installed NCCL) and on the environment of every launch. Forgetting it
-     brings the hazard back silently. It also connects every pair of *every* communicator,
-     including the stock ones, which costs more memory and init time. See the testbed checklist
-     item on `NCCL_RUNTIME_CONNECT=0`.
+  2. **Also set: `NCCL_RUNTIME_CONNECT=0`, but not sufficient.** `run_moe_inference.sh` exports it
+     (override by setting it before the launch). The hope was that NCCL would connect all peers
+     when the communicator is created, so `_warm_up_p2p` could be deleted. Tested 2026-12-23 on NCCL
+     2.30.7 (torch 2.14.1), 8 GPUs, with the hang reproduction from 1 (real decomposed dispatcher,
+     rank 0 uses the dispatch communicator first, rank 1 the combine communicator first):
+
+     | Warm-up | `NCCL_RUNTIME_CONNECT` | Result |
+     | --- | --- | --- |
+     | off | 0 | hangs (killed at 150 s) |
+     | off | 1 | hangs |
+     | on | 0 | passes |
+
+     `NCCL_DEBUG=INFO` shows every rank reading the variable as 0. So `=0` connects only the
+     collective algorithms (rings, trees) at init; P2P pairs are still connected on first use,
+     which is exactly the hazard. It also does not remove the stock alltoall's lazy setup, which
+     runs on the same on-demand P2P connections. So it stays set (collective setup moves to init
+     for both paths alike), and `_warm_up_p2p` is still needed for the P2P pairs; it stays at the
+     first decomposed forward, out of `__init__`, so the comparison with stock stays fair (see 1).
+     Reproduce:
+
+     ```bash
+     # <trial>.py: build MoEModelTestContainer(moe_token_dispatcher_type="decomposed_alltoall",
+     # ep_size=8), skip _maybe_warm_up_p2p(), then run _reversed_receive_trial(dispatch_group,
+     # combine_group) from tests/unit_tests/transformer/moe/test_decomposed_dispatcher.py.
+     NCCL_RUNTIME_CONNECT=0 PYTHONPATH=. timeout 150 \
+         python -m torch.distributed.run --nproc-per-node 8 <trial>.py
+     ```
+
 - **Creating groups: only safe today because EP spans the whole world.**
   - **The split.** Megatron binds `device_id`, so PyTorch builds every `new_group` with
     `ncclCommSplit` from the default communicator. That call is collective over **all** world
@@ -541,12 +563,19 @@ Consequences and caveats:
 - **Warmup is trimmed in analysis.** Drop the first K steps from the timer data before computing
   layer makespan and overlap.
 - **End-to-end time includes first-time costs** (NCCL connection setup, allocator growth, kernel
-  compilation). The decomposed path's extra communicators make this cost larger for it. To check:
-  `NCCL_RUNTIME_CONNECT=0` (connect all peers at communicator creation) may move NCCL setup out
-  of the timed region, depending on the NCCL version.
-- **Comparisons are unpaired.** The coordinator assigns prompts to ranks dynamically, so `D`
-  differs between runs. Compare distributions (makespan bucketed by token count) over several
-  trials, not run against run.
+  compilation). The decomposed path's extra communicators make this cost larger for it.
+  `NCCL_RUNTIME_CONNECT=0` (set by the launcher) moves only collective setup to init, not P2P
+  setup (tested 2026-12-23, see System flags, "P2P connections are set up on first use"). The
+  prefill warmup (`--prefill-warmup`, see moe-timing.md) moves the rest out of the timed run.
+- **Step-0 comparisons are paired (corrected 2026-12-23).** Earlier assumed unpaired because the
+  coordinator assigns prompts dynamically. But it sends each request to the least-loaded rank
+  (ties: lowest rank), and offline (`--incoming-requests-per-sec -1`) all requests arrive before
+  the first step, so the assignment is deterministic. Observed: Mixtral EP=8, longbench_qasper,
+  stock / thresh 0 MiB / thresh 64 MiB all have the same step-0 tokens per rank
+  (`[7104, 8832, 7680, 5888, 5248, 5888, 4736, 5696]`). Same tokens and same router should give
+  the same step-0 `D` (only the row sums were compared, not the full matrix). Later steps can
+  differ if generated tokens diverge. Not checked: online arrival rates, where timing decides
+  the assignment and runs are unpaired again.
 - **Prefill-only regime:** with one output token, end-to-end time ≈ the batch's prefill time
   (≈ max TTFT), with no decode or EOS effects.
 - **TTFT here is not serving TTFT.** All requests arrive at t=0, so TTFT = queueing behind other
@@ -560,7 +589,9 @@ Consequences and caveats:
       2026-10-27; `latency` is also populated in coordinator mode.
 - [ ] Choose warmup trim K. First run: steps 0–1 are warmup outliers, so K ≥ 2. Confirm on a
       longer run.
-- [ ] Check `NCCL_RUNTIME_CONNECT=0` support in the installed NCCL.
+- [x] Check `NCCL_RUNTIME_CONNECT=0` support in the installed NCCL. 2026-12-23: NCCL 2.30.7 reads
+      it, but it connects only collectives at init, not P2P pairs. Set by the launcher anyway;
+      not sufficient on its own, so the P2P warm-up stays.
 - [ ] Generated-token-ID comparison between stock and decomposed runs (analysis step).
 
 ## Timing

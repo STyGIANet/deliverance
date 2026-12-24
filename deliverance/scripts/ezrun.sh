@@ -21,6 +21,7 @@ Values (environment variable: default):
   MAX_TOKENS   128            (--max-new-tokens)
   THRESH       67108864       (--moe-decomposed-thresh, bytes; decomposed only)
   COALESCE     0              (--moe-decomposed-coalesce-tokens; decomposed only)
+  WARMUP       0              1 = untimed prefill warmup before the run (--prefill-warmup)
   PREFIX       <DATASET>_<DISPATCHER>
   TIMING_DIR   results/<PREFIX>
   PLOT_DIR     <TIMING_DIR>/plots
@@ -43,6 +44,7 @@ DATASET=${DATASET:-longbench_qasper}
 MAX_TOKENS=${MAX_TOKENS:-128}
 THRESH=${THRESH:-$((64 * 2**20))}
 COALESCE=${COALESCE:-0}
+WARMUP=${WARMUP:-0}
 
 # ask VAR "Label": prompt with the current value as default.
 ask() {
@@ -60,6 +62,7 @@ if [[ $interactive == 1 ]]; then
         ask THRESH "Decomposed threshold (bytes)"
         ask COALESCE "Coalesce tokens"
     fi
+    ask WARMUP "Prefill warmup (0/1)"
 fi
 
 # Derived defaults follow the values chosen above.
@@ -69,6 +72,8 @@ TIMING_DIR=${TIMING_DIR:-results/${PREFIX}}
 [[ $interactive == 1 ]] && ask TIMING_DIR "Timing dir"
 PLOT_DIR=${PLOT_DIR:-${TIMING_DIR}/plots}
 
+launcher_args=()
+[[ $WARMUP == 1 ]] && launcher_args+=(--prefill-warmup)
 megatron_args=()
 if [[ $DISPATCHER == decomposed_alltoall ]]; then
     megatron_args+=(--moe-decomposed-thresh "$THRESH"
@@ -80,6 +85,7 @@ Dispatcher : $DISPATCHER
 Model      : $MODEL
 Dataset    : $DATASET
 Max tokens : $MAX_TOKENS
+Warmup     : $WARMUP
 Megatron   : ${megatron_args[*]:-(none)}
 Timing dir : $TIMING_DIR
 Plot dir   : $PLOT_DIR (prefix $PREFIX)
@@ -98,7 +104,7 @@ fi
 
 bash deliverance/scripts/run_moe_inference.sh \
     --model "$MODEL" --dataset "$DATASET" --dispatcher "$DISPATCHER" \
-    --max-new-tokens "$MAX_TOKENS" --timing-dir "$TIMING_DIR" \
+    --max-new-tokens "$MAX_TOKENS" --timing-dir "$TIMING_DIR" "${launcher_args[@]}" \
     -- "${megatron_args[@]}"
 
 python deliverance/scripts/plot_moe_timeline.py "$TIMING_DIR" \

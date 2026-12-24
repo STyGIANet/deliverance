@@ -40,6 +40,8 @@ Options:
   --max-new-tokens N      Tokens generated per prompt (default: 64)
   --max-seq-length N      Prompt + generation token limit (default: 4096)
   --kv-cache-gb N         GPU KV cache per rank in GiB (default: 4)
+  --prefill-warmup        Prefill the prompts once, untimed, before the timed run
+                          (deliverance/scripts/offline_inference.py); timing skips it
   --dry-run               Print what would run (including any download or
                           conversion) without doing it
   -h, --help              Show this help
@@ -89,6 +91,7 @@ samples=""
 max_new_tokens=64
 max_seq_length=4096
 kv_cache_gb=4
+warmup=false
 dry_run=false
 extra_args=()
 
@@ -173,6 +176,10 @@ while (($#)); do
       need_value "$@"
       kv_cache_gb="$2"
       shift 2
+      ;;
+    --prefill-warmup)
+      warmup=true
+      shift
       ;;
     --dry-run)
       dry_run=true
@@ -348,7 +355,9 @@ if [[ -n "$timing_dir" ]]; then
 fi
 
 cmd=(
-  python -m torch.distributed.run --standalone "--nproc-per-node=$gpu_count" -m examples.inference.offline_inference
+  # Wrapper around examples/inference/offline_inference.py that adds --prefill-warmup.
+  python -m torch.distributed.run --standalone "--nproc-per-node=$gpu_count"
+  deliverance/scripts/offline_inference.py
   --load "$model"
   --use-checkpoint-args --auto-detect-ckpt-format
   --tensor-model-parallel-size "$tp_size"
@@ -372,6 +381,9 @@ cmd=(
 if [[ -n "$samples" ]]; then
   cmd+=(--prompt-file-num-truncate "$samples")
 fi
+if "$warmup"; then
+  cmd+=(--prefill-warmup)
+fi
 if [[ -n "$tokenizer_model" ]]; then
   # Without this flag the checkpoint's tokenizer args override ours.
   cmd+=(
@@ -386,8 +398,8 @@ printf 'Model: %s (%s)\nCheckpoint: %s\nDataset: %s\n' \
   "$model" "$model_source" "${checkpoint_format:-not yet prepared}" "$dataset"
 printf 'Parallelism: TP=%s PP=%s EP=%s on %s GPUs\n' \
   "$tp_size" "$pp_size" "$ep_size" "$gpu_count"
-printf 'Dispatcher: %s\nTokenizer: %s\nTiming: %s\nOutput: %s\n' \
-  "$dispatcher" "${tokenizer_model:-from checkpoint args}" "${timing_dir:-off}" "$output"
+printf 'Dispatcher: %s\nTokenizer: %s\nTiming: %s\nWarmup: %s\nOutput: %s\n' \
+  "$dispatcher" "${tokenizer_model:-from checkpoint args}" "${timing_dir:-off}" "$warmup" "$output"
 if "$dry_run"; then
   printf 'Command: '
   printf '%q ' "${cmd[@]}"
@@ -397,6 +409,10 @@ fi
 
 cd "$repo_dir"
 mkdir -p "$(dirname "$output")"
+# Connect NCCL's collective algorithms when a communicator is created, for both dispatchers.
+# P2P pairs still connect on first use (see deliverance/docs/decomposed-a2a-notes.md). Recorded in
+# the manifest's environment. Set it before the launch to override.
+export NCCL_RUNTIME_CONNECT="${NCCL_RUNTIME_CONNECT:-0}"
 if [[ -n "$timing_dir" ]]; then
   mkdir -p "$timing_dir"
   export MOE_PHASE_TIMING_DIR="$timing_dir"

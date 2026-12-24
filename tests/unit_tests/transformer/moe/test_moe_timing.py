@@ -94,6 +94,26 @@ class TestMoEPhaseTimer:
             MoEPhaseTimer(str(tmp_path), rank=0)
 
 
+def _alltoall_moe_layer():
+    """One stock alltoall MoE layer (4 experts, top-2, hidden 64) in eval mode."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
+        moe_router_topk=2,
+        moe_ffn_hidden_size=128,
+        add_bias_linear=False,
+        moe_grouped_gemm=False,
+    )
+    submodules = get_submodules(
+        get_gpt_layer_local_submodules(num_experts=4, moe_grouped_gemm=False).mlp
+    )
+    assert isinstance(submodules, MoESubmodules)
+    return MoELayer(config, submodules, layer_number=1).cuda().eval()
+
+
 class TestMoELayerTiming:
 
     def teardown_method(self, method):
@@ -107,22 +127,7 @@ class TestMoELayerTiming:
         monkeypatch.setattr(moe_timing, "_timer", None)
         monkeypatch.setattr(moe_timing, "_timer_checked", False)
 
-        config = TransformerConfig(
-            num_layers=1,
-            hidden_size=64,
-            num_attention_heads=4,
-            num_moe_experts=4,
-            moe_token_dispatcher_type="alltoall",
-            moe_router_topk=2,
-            moe_ffn_hidden_size=128,
-            add_bias_linear=False,
-            moe_grouped_gemm=False,
-        )
-        submodules = get_submodules(
-            get_gpt_layer_local_submodules(num_experts=4, moe_grouped_gemm=False).mlp
-        )
-        assert isinstance(submodules, MoESubmodules)
-        moe_layer = MoELayer(config, submodules, layer_number=1).cuda().eval()
+        moe_layer = _alltoall_moe_layer()
         hidden_states = torch.randn(16, 2, 64, device="cuda")
 
         with torch.no_grad():
@@ -145,3 +150,32 @@ class TestMoELayerTiming:
                 "post",
             ]
             assert row["n_tokens_recv"] == 32 * 2  # top-2, EP=1: every routed copy stays local
+
+    def test_paused_forwards_are_not_recorded(self, tmp_path, monkeypatch):
+        """A warmup with timing paused leaves no rows; the first forward after resuming is step 0,
+        and timing cannot be paused once the timer exists."""
+        Utils.initialize_model_parallel(1, 1)
+        _set_random_seed(seed_=123, data_parallel_random_init=False)
+        out_dir = tmp_path / f"rank{torch.distributed.get_rank()}"
+        monkeypatch.setenv(moe_timing.MOE_PHASE_TIMING_ENV, str(out_dir))
+        monkeypatch.setattr(moe_timing, "_timer", None)
+        monkeypatch.setattr(moe_timing, "_timer_checked", False)
+        monkeypatch.setattr(moe_timing, "_enabled", True)
+        moe_layer = _alltoall_moe_layer()
+        hidden_states = torch.randn(16, 2, 64, device="cuda")
+
+        moe_timing.set_moe_phase_timing_enabled(False)
+        with torch.no_grad():
+            for _ in range(3):
+                moe_layer(hidden_states)
+        assert moe_timing._timer is None
+        moe_timing.set_moe_phase_timing_enabled(True)
+        with torch.no_grad():
+            for _ in range(2):
+                moe_layer(hidden_states)
+        with pytest.raises(AssertionError):
+            moe_timing.set_moe_phase_timing_enabled(False)
+        moe_timing.get_moe_phase_timer().close()
+
+        rows = _read_rows(out_dir, rank=torch.distributed.get_rank())
+        assert [r["step"] for r in rows] == [0, 1]
