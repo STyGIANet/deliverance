@@ -31,7 +31,7 @@ The [prefill launcher](../scripts/run_inference.sh) and [training launcher](../s
 | `original_mw` | Both | Stream-based maximum-weight dispatcher with Transformer Engine experts |
 | `persistent_mw_serial` | Prefill | Deliverance with dispatch, computation and return serialized on each rank |
 | `persistent_mw_fixed` | Prefill | Deliverance with overlap and fixed transfer order |
-| `persistent_mw` | Both | Deliverance with maximum-weight decomposition and the `joint_cut` policy |
+| `persistent_mw` | Both | Deliverance with maximum-weight decomposition and the `joint` policy by default |
 
 The [prefill controls](../controls.py) use the same assignment representation. The `persistent_mw_fixed` comparison measures the combined effect of transfer ordering and worker scheduling. The training comparison also includes differences in backward execution. Deliverance saves forward intermediates and runs its own backward megakernel. The BvN and original maximum-weight controls use Transformer Engine backward.
 
@@ -93,7 +93,11 @@ python -m pytest -q deliverance/tests
 
 Both launchers run EP8 replay checks before measurement. Training also checks standalone forward values and gradients on ragged and skewed routes. When `TRAIN_TRACE` points to the Qwen3-30B-A3B capture for layers 24 and 40, the launcher includes real-layer gradient checks.
 
-[Calibration](../calibration.py) uses intermediate and late layers of the workload under study. It compares kernel candidates with a collective reference on fixed routes, selects a grouped GEMM configuration and fixes transfer parameters per layer. Deliverance uses `joint_cut` throughout. In the absence of topology cuts, the scheduler retains the initial matching order. Calibration time is excluded. The resulting measurements characterize execution after tuning on the workload itself. The standalone dispatcher uses built-in defaults unless a profile is supplied through `DELIVERANCE_TUNING`.
+[Calibration](../calibration.py) uses intermediate and late layers of the workload under study. It compares kernel candidates with a collective reference on fixed routes, selects a grouped GEMM configuration and fixes transfer parameters per layer. The default `joint` policy prioritizes matchings by their largest transfer. The policy remains fixed across all layers during calibration and measurement. Calibration time is excluded. The resulting measurements characterize execution after tuning on the workload itself. The standalone dispatcher uses built-in defaults unless a profile is supplied through `DELIVERANCE_TUNING`.
+
+### Optional matching order comparison
+
+Both launchers accept `DELIVERANCE_POLICY=joint_cut` to reorder the same matchings by cumulative traffic across detected topology cuts. The communication workers and readiness rules remain unchanged. Without verified cuts, both policies use the same order. Check `rank-cuts.json` for the detected cuts and `calibrate/transfer.json` for the policy and transfer settings. Each run calibrates independently. Differences in transfer settings can also affect the timing comparison.
 
 ## Reading the results
 

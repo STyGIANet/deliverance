@@ -1386,7 +1386,7 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
 class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
     """EP8 maximum-weight all-to-all with fused dispatch, experts and combine."""
 
-    persistent_policy = "joint_cut"
+    persistent_policy = "joint"
 
     def _build_schedule_impl(self) -> None:
         from deliverance.backend.planner import prepare

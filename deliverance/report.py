@@ -17,7 +17,8 @@ def prefill(root, repeats, model, samples, warmup):
     rows = []
     warmups = {}
     profile = root / "calibrate"
-    if json.loads((profile / "transfer.json").read_text())["policy"] != "joint_cut":
+    policy = json.loads((profile / "transfer.json").read_text())["policy"]
+    if policy not in ("joint", "joint_cut"):
         raise ValueError("Unexpected scheduling policy")
     topology = json.loads((profile / "rank-cuts.json").read_text())
     context = json.loads((root / "context.json").read_text())

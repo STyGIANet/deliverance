@@ -126,10 +126,14 @@ class Calibration:
 
     def __init__(self, layers, bank, out):
         self.layers, self.bank, self.out = layers, bank, out
+        self.policy = bank["persistent_mw"][0].persistent_policy
         self.probes = make_bank(layers, ("persistent_mw",))
         for probe, dispatcher in zip(
             self.probes["persistent_mw"], bank["persistent_mw"], strict=True
         ):
+            if dispatcher.persistent_policy != self.policy:
+                raise ValueError("Expected one scheduling policy across all layers")
+            probe.persistent_policy = self.policy
             probe.persistent_cuts = dispatcher.persistent_cuts
         self.phase = "capture"
         self.step = 0
@@ -251,7 +255,7 @@ class Calibration:
             (self.out / "transfer.json").write_text(
                 json.dumps(
                     dict(
-                        policy="joint_cut",
+                        policy=self.policy,
                         jobs=self.jobs,
                         max_rank_ms=times.tolist(),
                         selected=choices,
@@ -268,6 +272,6 @@ class Calibration:
         self.probes.clear()
         if dist.get_rank() == 0:
             print(
-                "Deliverance MW uses joint_cut on every layer. Transfer settings frozen.",
+                f"Deliverance MW uses {self.policy} on every layer. Transfer settings frozen.",
                 flush=True,
             )

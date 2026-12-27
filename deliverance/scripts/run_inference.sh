@@ -4,6 +4,8 @@
 # Qwen3 EP8 prefill
 ########################################
 
+# Matching order: joint (largest first) or joint_cut (topology-aware).
+export DELIVERANCE_POLICY=${DELIVERANCE_POLICY:-joint}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(realpath -m "${OUT:-$ROOT/local/prefill-$(date +%Y%m%d-%H%M%S)}")
 MODEL=${MODEL:-qwen3-30b-a3b}

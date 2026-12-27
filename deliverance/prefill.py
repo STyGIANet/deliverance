@@ -9,10 +9,20 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import METHODS
+from deliverance.methods import METHODS, scheduling_policy
 from deliverance.calibration import Calibration
 from deliverance.controls import make_bank
 from megatron.core.transformer.moe.moe_layer import MoELayer
+
+
+def configure_schedule(bank, cuts):
+    policy = scheduling_policy()
+    for name, group in bank.items():
+        if name.startswith("persistent_"):
+            for dispatcher in group:
+                dispatcher.persistent_cuts = cuts
+                if name != "persistent_mw_fixed":
+                    dispatcher.persistent_policy = policy
 
 
 def setup(model, *, method="calibrate"):
@@ -53,9 +63,7 @@ def setup(model, *, method="calibrate"):
     else:
         raise ValueError(f"Unknown prefill method {method}")
     methods = tuple(bank)
-    for group in bank.values():
-        for dispatcher in group:
-            dispatcher.persistent_cuts = cuts
+    configure_schedule(bank, cuts)
     if rank == 0:
         print("Routed layers", len(layers), "methods", methods, flush=True)
     return layers, methods, repeats, out, rank, bank
@@ -129,7 +137,7 @@ def prefill(model, tokenizer, config, prompts, sampling):
             transfer = json.loads((profile / "transfer.json").read_text())
             topology = json.loads((profile / "rank-cuts.json").read_text())
             if (
-                transfer["policy"] != "joint_cut"
+                transfer["policy"] != scheduling_policy()
                 or pack_cuts(topology["cuts"]) != bank[method][0].persistent_cuts
             ):
                 raise RuntimeError("Incompatible calibration profile")

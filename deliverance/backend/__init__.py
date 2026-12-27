@@ -19,7 +19,7 @@ class Deliverance:
     includes its router probability. The caller owns token permutation and reduction.
     """
 
-    persistent_policy = "joint_cut"
+    persistent_policy = "joint"
 
     def __init__(self, group=None, *, cuts=()):
         if not dist.is_initialized():
@@ -31,6 +31,8 @@ class Deliverance:
             raise ValueError("Deliverance requires a single EP8 group")
         self.ep_rank = dist.get_rank(self.ep_group)
         self.persistent_cuts = pack_cuts(tuple(cuts))
+        if self.persistent_cuts:
+            self.persistent_policy = "joint_cut"
 
     def __call__(self, x, probabilities, gate_up, down, counts):
         """Run BF16 SwiGLU with FP32 probabilities and CPU counts[src,dst,expert]."""

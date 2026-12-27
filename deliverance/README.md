@@ -10,7 +10,7 @@ An assignment is one token routed to one expert. A token routed to eight experts
 
 The planner sums assignment counts over experts to form an 8 x 8 traffic matrix. Entry `[s, d]` counts rows sent from source rank `s` to destination rank `d`. Diagonal entries represent local work and require no peer transfer. The planner repeatedly selects a maximum-weight matching of the remaining off-diagonal edges. Each of the seven matchings assigns each rank one outgoing peer and one incoming peer.
 
-The initial order places matchings with larger peak transfers first. When topology masks are available, `joint_cut` reorders the matchings to balance cumulative traffic across the specified groups of GPUs. The execution policy remains the same across layers. The matching sequence can change with the routing matrix.
+The default `joint` policy prioritizes matchings in descending order of their largest transfer. Ties retain decomposition order. The optional `joint_cut` policy reorders these same matchings to balance cumulative traffic across specified groups of GPUs. The execution policy remains the same across layers. The matching sequence can change with the routing matrix.
 
 Local inputs are available immediately. Remote expert work depends on the arrival of its inputs, and a return depends on the corresponding expert output. Shared communication workers prioritize eligible dispatches and issue ready returns when no dispatch is eligible. These dependencies allow computation and communication to proceed concurrently. The amount of overlap depends on the distribution of assignments and the relative costs of computation and transfer.
 
@@ -40,7 +40,7 @@ Let `R` denote the number of assignments originating on this rank, `E` the numbe
 
 The caller exchanges counts so every rank supplies the same tensor values. For source rank `s`, the sum of `counts[s]` must equal `R`. The sum of `counts[:, s, :]` gives the number of assignments its experts receive.
 
-Construct one module per layer after process group initialization. Here `ep_group` is the eight-rank expert group. The optional `cuts` argument accepts a sequence of bitmasks in group rank order. Omitting it preserves the initial matching order.
+Construct one module per layer after process group initialization. Here `ep_group` is the eight-rank expert group. Omitting `cuts` selects `joint`. Passing a nonempty sequence of rank bitmasks through `cuts` selects `joint_cut`.
 
 ```python
 import torch

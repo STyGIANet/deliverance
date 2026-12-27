@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import TRAIN_METHODS
+from deliverance.methods import TRAIN_METHODS, scheduling_policy
 from megatron.core.pipeline_parallel import schedules
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -80,10 +80,12 @@ def configure(model, config):
         ):
             raise RuntimeError("Calibration and training rank cuts differ")
         transfer = json.loads((profile / "transfer.json").read_text())
-        if transfer.get("policy") != "joint_cut":
-            raise RuntimeError("Expected a joint_cut transfer profile")
+        policy = scheduling_policy()
+        if transfer.get("policy") != policy:
+            raise RuntimeError(f"Expected a {policy} transfer profile")
         for d, c in zip(bank, transfer["selected"], strict=True):
             d.persistent_tuning = tuple(c)
+            d.persistent_policy = policy
             d.persistent_cuts = cuts
     else:
         bank = make_bank(layers, (method,))[method]

@@ -4,6 +4,8 @@
 # Qwen3 EP8 training, two microbatches per rank
 ########################################
 
+# Matching order: joint (largest first) or joint_cut (topology-aware).
+export DELIVERANCE_POLICY=${DELIVERANCE_POLICY:-joint}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(realpath -m "${OUT:-$ROOT/local/training-$(date +%Y%m%d-%H%M%S)}")
 NAME=qwen3-30b-a3b

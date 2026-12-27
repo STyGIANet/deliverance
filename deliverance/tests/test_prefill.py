@@ -246,7 +246,7 @@ def test_isolated_prefill_report(tmp_path):
 
     profile = tmp_path / "calibrate"
     profile.mkdir()
-    (profile / "transfer.json").write_text(json.dumps({"policy": "joint_cut"}))
+    (profile / "transfer.json").write_text(json.dumps({"policy": "joint"}))
     (profile / "rank-cuts.json").write_text("{}")
     (tmp_path / "context.json").write_text(json.dumps({"lengths": [12, 20]}))
     for name in (*METHODS, "tbo_prefill"):

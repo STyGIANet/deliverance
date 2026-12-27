@@ -415,11 +415,27 @@ def test_persistent_replay():
             )
 
 
-def test_fixed_joint_cut_calibration(tmp_path, monkeypatch):
+def test_joint_calibration(tmp_path, monkeypatch):
+    from deliverance.methods import scheduling_policy
+    import pytest
+
+    monkeypatch.delenv("DELIVERANCE_POLICY", raising=False)
+    assert scheduling_policy() == "joint"
+    _check_calibration(tmp_path, monkeypatch, scheduling_policy())
+    monkeypatch.setenv("DELIVERANCE_POLICY", "joint_cut")
+    assert scheduling_policy() == "joint_cut"
+    _check_calibration(tmp_path, monkeypatch, scheduling_policy())
+    monkeypatch.setenv("DELIVERANCE_POLICY", "unknown")
+    with pytest.raises(ValueError, match="DELIVERANCE_POLICY"):
+        scheduling_policy()
+
+
+def _check_calibration(tmp_path, monkeypatch, policy):
     """Only transfer settings vary by layer. The fixed-order control stays separate."""
     import json
     from unittest.mock import patch
     import deliverance.calibration as f
+    from deliverance.prefill import configure_schedule
     from deliverance.methods import METHODS
     from deliverance.backend.runtime import _TUNING
     from megatron.core.transformer.moe.token_dispatcher import MoEDeliveranceDispatcher
@@ -436,8 +452,9 @@ def test_fixed_joint_cut_calibration(tmp_path, monkeypatch):
         return result
 
     b = bank(layers)
-    for d in b["persistent_mw"]:
-        d.persistent_cuts = 3
+    assert MoEDeliveranceDispatcher.persistent_policy == "joint"
+    configure_schedule(b, 3)
+    assert all(d.persistent_cuts == 3 for d in b["persistent_mw_fixed"])
 
     class Event:
         def __init__(self, enable_timing):
@@ -477,7 +494,7 @@ def test_fixed_joint_cut_calibration(tmp_path, monkeypatch):
             for i, l in enumerate(layers):
                 l(0)
                 assert c.phase == "transfer"
-                assert l.token_dispatcher.persistent_policy == "joint_cut"
+                assert l.token_dispatcher.persistent_policy == policy
                 assert l.token_dispatcher.persistent_cuts == 3
                 assert l.token_dispatcher.persistent_tuning == key
                 c.events[-1][0].ms = 1.0 + (
@@ -487,11 +504,11 @@ def test_fixed_joint_cut_calibration(tmp_path, monkeypatch):
                 )
             c.finish()
         assert not (out / "policy.json").exists()
-        assert json.loads((out / "transfer.json").read_text())["policy"] == "joint_cut"
+        assert json.loads((out / "transfer.json").read_text())["policy"] == policy
         for name in ("persistent_mw", "persistent_mw_serial", "persistent_mw_fixed"):
             for i, d in enumerate(b[name]):
                 assert d.persistent_policy == (
-                    "fixed" if name.endswith("_fixed") else "joint_cut"
+                    "fixed" if name.endswith("_fixed") else policy
                 )
                 assert d.persistent_tuning == candidates[i % 2]
         assert all(not l._forward_hooks and not l._forward_pre_hooks for l in layers)
@@ -691,6 +708,7 @@ def test_deliverance_package_contract(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
     monkeypatch.setattr(dist, "get_rank", lambda group: 2)
+    assert Deliverance(group=object()).persistent_policy == "joint"
     layer = Deliverance(group=object(), cuts=(3, 12))
     assert layer.persistent_policy == "joint_cut"
     assert layer.persistent_cuts == 0x0C03

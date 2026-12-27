@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deliverance"
-version = "0.3.0"
+version = "0.3.1"
 description = "EP8 maximum-weight MoE all-to-all and grouped SwiGLU megakernel"
 readme = "README.md"
 requires-python = ">=3.10"
