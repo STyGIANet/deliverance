@@ -1,2 +1,20 @@
+# Checkpoints, benchmark output and local datasets
 ckpt/
 wheels/
+/local/
+/results/
+/datasets/
+
+# Python packaging and caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+/.venv/
+/build/
+/dist/
+
+# Compiled extensions
+*.so
+*.o

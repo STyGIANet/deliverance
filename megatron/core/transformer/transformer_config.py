@@ -978,13 +978,14 @@ class TransformerConfig(ModelParallelConfig):
     specified capacity, similar to GShard, Switch-Transformer, and DeepSpeed-MoE. Note that this is
     currently unsupported so should remain False."""
 
-    moe_token_dispatcher_type: Literal['allgather', 'alltoall', 'flex', 'decomposed_alltoall'] = (
+    moe_token_dispatcher_type: Literal['allgather', 'alltoall', 'flex', 'decomposed_alltoall', 'deliverance'] = (
         "allgather"
     )
     """The type of token dispatcher to use. The default is 'allgather'.
-    Options are 'allgather', 'alltoall', 'flex' and 'decomposed_alltoall'. 'decomposed_alltoall'
+    Options include 'allgather', 'alltoall', 'flex', 'deliverance' and 'decomposed_alltoall'. 'decomposed_alltoall'
     decomposes the token demand matrix into matchings and pipelines the per-matching P2P
-    dispatch, expert compute and combine."""
+    dispatch, expert compute and combine. 'deliverance' uses a single cooperative EP8
+    megakernel for dispatch, grouped SwiGLU experts and combine on every forward."""
 
     moe_decomposed_coalesce_tokens: Optional[int] = 0
     """Coalescing threshold (tokens) for the 'decomposed_alltoall' dispatcher. Received chunks are
@@ -1629,9 +1630,27 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    def _validate_deliverance(self) -> None:
+        """Check the EP8 megakernel's input contract before allocating the model."""
+        if self.expert_model_parallel_size != 8 or not self.num_moe_experts or self.num_moe_experts % 8:
+            raise ValueError("Deliverance requires EP8 and an equal number of experts per rank")
+        if self.moe_decomposed_coalesce_tokens != 0 or self.moe_decomposed_order != "largest_first":
+            raise ValueError("Deliverance uses largest-first MW matching without coalescing")
+        if (
+            not self.bf16 or self.fp8 or self.fp4 or self.moe_router_dtype != "fp32"
+            or not self.moe_grouped_gemm or not self.gated_linear_unit
+            or self.activation_func is not torch.nn.functional.silu or self.add_bias_linear
+            or self.moe_apply_probs_on_input or self.moe_latent_size
+            or self.moe_mlp_glu_interleave_size is not None
+            or self.activation_func_clamp_value is not None or self.moe_router_padding_for_quantization
+        ):
+            raise ValueError("Deliverance requires BF16 bias-free grouped SwiGLU and FP32 routing")
+        if self.hidden_size % 128 or (self.moe_ffn_hidden_size or self.ffn_hidden_size) % 64:
+            raise ValueError("Deliverance requires hidden size divisible by 128 and expert FFN by 64")
+
     def _validate_decomposed_alltoall(self) -> None:
         """Validate settings for moe_token_dispatcher_type='decomposed_alltoall'."""
-        prefix = "moe_token_dispatcher_type='decomposed_alltoall'"
+        prefix = f"moe_token_dispatcher_type={self.moe_token_dispatcher_type!r}"
         if self.num_moe_experts is None:
             raise ValueError(f"{prefix} requires num_moe_experts.")
         if self.expert_model_parallel_size <= 1:
@@ -2199,7 +2218,9 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_token_dispatcher_type='flex'."
                 )
 
-        if self.moe_token_dispatcher_type == "decomposed_alltoall":
+        if self.moe_token_dispatcher_type == "deliverance":
+            self._validate_deliverance()
+        if self.moe_token_dispatcher_type in ("deliverance", "decomposed_alltoall"):
             self._validate_decomposed_alltoall()
 
         if self.moe_dispatch_fwd_dtype != 'bf16' or self.moe_combine_bwd_dtype != 'bf16':

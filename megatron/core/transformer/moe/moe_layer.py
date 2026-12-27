@@ -28,6 +28,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
     MoEAllGatherTokenDispatcher,
     MoEAlltoAllTokenDispatcher,
     MoEDecomposedAlltoAllDispatcher,
+    MoEDeliveranceDispatcher,
     MoEFlexTokenDispatcher,
     MoETokenDispatcher,
 )
@@ -356,8 +357,13 @@ class MoELayer(BaseMoELayer):
                 config=self.config,
                 pg_collection=pg_collection,
             )
-        elif config.moe_token_dispatcher_type == "decomposed_alltoall":
-            self.token_dispatcher = MoEDecomposedAlltoAllDispatcher(
+        elif config.moe_token_dispatcher_type in ("decomposed_alltoall", "deliverance"):
+            dispatcher_cls = (
+                MoEDeliveranceDispatcher
+                if config.moe_token_dispatcher_type == "deliverance"
+                else MoEDecomposedAlltoAllDispatcher
+            )
+            self.token_dispatcher = dispatcher_cls(
                 self.num_local_experts,
                 self.local_expert_indices,
                 config=self.config,
@@ -719,6 +725,11 @@ class MoELayer(BaseMoELayer):
             self.token_dispatcher, MoEDecomposedAlltoAllDispatcher
         ), f"decomposed_alltoall dispatcher was replaced by {type(self.token_dispatcher).__name__}"
 
+        if self.config.moe_token_dispatcher_type == "deliverance" and not isinstance(
+            self.token_dispatcher, MoEDeliveranceDispatcher
+        ):
+            raise RuntimeError("Deliverance dispatcher was replaced")
+
         # Per-phase timing (MOE_PHASE_TIMING_DIR). Only whole forward passes are timed: partial
         # CUDA-graph execution and recompute would produce incomplete or duplicate records.
         timer = get_moe_phase_timer()
@@ -770,11 +781,23 @@ class MoELayer(BaseMoELayer):
                     if timing is not None:
                         timing.path = f"{timing.path}:stock"
                 if decomposed:
-                    # Dispatch, expert compute and combine pipelined per matching on side
-                    # streams; timed per matching / batch inside.
-                    output = self.token_dispatcher.dispatch_compute_combine(
-                        hidden_states, probs, self.experts, timing=timing
-                    )
+                    # The ordinary inference path consumes the symmetric result immediately
+                    # on this stream. Split forwards and training must own their output.
+                    dispatcher = self.token_dispatcher
+                    if (
+                        isinstance(dispatcher, MoEDeliveranceDispatcher)
+                        and intermediate_tensors is None
+                        and "postprocess" in self.fwd_execution_map
+                        and not torch.is_grad_enabled()
+                        and not self.training
+                    ):
+                        output = dispatcher.dispatch_compute_combine(
+                            hidden_states, probs, self.experts, timing=timing, borrow_output=True
+                        )
+                    else:
+                        output = dispatcher.dispatch_compute_combine(
+                            hidden_states, probs, self.experts, timing=timing
+                        )
                     mlp_bias = None
                     if timing is not None:
                         timing.n_tokens_recv = sum(self.token_dispatcher.recv_counts)

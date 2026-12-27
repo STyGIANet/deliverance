@@ -1,0 +1,35 @@
+# BF16 Megatron Bridge conversion, EP8 and TP1. Architecture from the Qwen3-235B-A22B config.
+hf_repo = "Qwen/Qwen3-235B-A22B"
+converter = "bridge"
+architecture = "Qwen3MoeForCausalLM"
+tokenizer_type = "HuggingFaceTokenizer"
+megatron_args = [
+    "--no-masked-softmax-fusion",
+    "--disable-bias-linear",
+    "--untie-embeddings-and-output-weights",
+    "--position-embedding-type", "rope",
+    "--no-rope-fusion",
+    "--normalization", "RMSNorm",
+    "--norm-epsilon", "1e-6",
+    "--swiglu",
+    "--num-layers", "94",
+    "--hidden-size", "4096",
+    "--ffn-hidden-size", "12288",
+    "--num-attention-heads", "64",
+    "--group-query-attention",
+    "--num-query-groups", "4",
+    "--kv-channels", "128",
+    "--qk-layernorm",
+    "--num-experts", "128",
+    "--moe-ffn-hidden-size", "1536",
+    "--moe-router-topk", "8",
+    "--moe-router-dtype", "fp32",
+    "--seq-length", "4096",
+    "--max-position-embeddings", "40960",
+    "--make-vocab-size-divisible-by", "1187",
+    "--use-mcore-models",
+    "--rotary-percent", "1.0",
+    "--rotary-base", "1000000",
+    "--no-bias-swiglu-fusion",
+]
+hf_include = ["*.json", "*.safetensors", "*.txt"]

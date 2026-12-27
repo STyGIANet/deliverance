@@ -145,6 +145,22 @@ def prefill_warmup(args, model, tokenizer, inference_config, prompts_list, sampl
 
 def run_sync(args, model, tokenizer, inference_config, requests, prompts_list, sampling_params):
     """Upstream sync runner, preceded by the warmup session when --prefill-warmup is given."""
+    if os.getenv("DELIVERANCE_FULL_FORWARD"):
+        # Upstream resolves max_sequence_length from requests. Check the actual
+        # Megatron tokenization against the preflight before launching inference.
+        import json
+        from pathlib import Path
+
+        from deliverance.prefill import prefill
+
+        directory = Path(os.environ["DELIVERANCE_FULL_FORWARD"])
+        report = json.loads((directory / "context.json").read_text())
+        if [len(r.prompt_tokens) for r in requests] != report["lengths"]:
+            raise ValueError("Megatron prompt lengths differ from preflight")
+        if inference_config.max_sequence_length > report["limit"]:
+            raise ValueError("Runtime context exceeds the configured position limit")
+        inference_config.ep_consensus_interval = 1
+        return prefill(model, tokenizer, inference_config, prompts_list, sampling_params)
     if args.prefill_warmup:
         prefill_warmup(args, model, tokenizer, inference_config, prompts_list, sampling_params)
     _upstream_run_sync(args, model, tokenizer, inference_config, requests, prompts_list,

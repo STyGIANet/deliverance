@@ -1026,6 +1026,11 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
         # CPU time of the last _build_schedule(), for the MoE phase timer.
         self.schedule_cpu_us = None
 
+        if config.moe_token_dispatcher_type == "deliverance":
+            # Peer stores use symmetric memory. No P2P communicators or side streams.
+            self.thresh = 0
+            return
+
         # Global ranks of the EP group, indexed by EP rank (the src/dst indices of the schedule).
         self.ep_global_ranks = torch.distributed.get_process_group_ranks(self.ep_group)
         self.dispatch_group, self.combine_group = self._get_comm_groups(self.ep_global_ranks)
@@ -1376,6 +1381,29 @@ class MoEDecomposedAlltoAllDispatcher(MoEAlltoAllTokenDispatcher):
         # record_stream is needed.
         main.wait_stream(self.combine_stream)
         return out
+
+
+class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
+    """EP8 maximum-weight all-to-all with fused dispatch, experts and combine."""
+
+    persistent_policy = "joint_cut"
+
+    def _build_schedule_impl(self) -> None:
+        from deliverance.backend.planner import prepare
+
+        prepare(self)
+        self.recv_counts = list(self.output_splits)
+
+    def dispatch_compute_combine(
+        self, permuted_tokens, permuted_probs, experts, timing=None, *, borrow_output=False
+    ):
+        """Borrow the symmetric output only for immediate inference unpermutation."""
+        from deliverance.integration import routed
+
+        if timing is not None:
+            timing.path = "deliverance"
+        with moe_phase(timing, "persistent", tokens=sum(self.recv_counts)):
+            return routed(self, permuted_tokens, permuted_probs, experts, borrow_output=borrow_output)
 
 
 class _DispatchManager(ABC):

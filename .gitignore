@@ -26,3 +26,8 @@ docs/apidocs
 # Git worktrees
 .worktrees/
 .claude/worktrees/
+
+# Local dependencies and checkpoints created by the Deliverance setup
+/apex/
+/ninja/
+/ckpt/

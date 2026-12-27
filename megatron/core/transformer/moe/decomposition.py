@@ -37,22 +37,15 @@ def greedy_maxweight_decompose(weights: np.ndarray) -> List[np.ndarray]:
     if n <= 1:
         return []
 
-    available = np.ones((n, n), dtype=bool)
-    np.fill_diagonal(available, False)
-
-    max_weight = float(np.max(weights)) if weights.size else 0.0
-    blocked_cost = max_weight + 1.0
+    # A finite per-edge penalty can still win on total cost, even if it
+    # exceeds every individual weight. Forbid used pairs in the solver.
+    cost = np.negative(weights, dtype=np.float64)
+    np.fill_diagonal(cost, np.inf)
     matchings: List[np.ndarray] = []
-
-    while available.any():
-        cost = np.where(available, -weights.astype(np.float64), blocked_cost)
+    for _ in range(n - 1):
         row_ind, col_ind = linear_sum_assignment(cost)
-        if len(row_ind) != n or np.any(~available[row_ind, col_ind]):
-            raise ValueError("Failed to find a valid perfect matching in maxweight decomposition.")
-
-        matchings.append(col_ind.astype(np.int64))
-
-        available[row_ind, col_ind] = False
+        matchings.append(col_ind)
+        cost[row_ind, col_ind] = np.inf
 
     return matchings
 
