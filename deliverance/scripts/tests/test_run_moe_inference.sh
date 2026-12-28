@@ -7,6 +7,9 @@ launcher="$script_dir/../run_moe_inference.sh"
 fixtures_dir="$(mktemp -d)"
 trap 'rm -r -- "$fixtures_dir"' EXIT
 
+# The legacy checkpoint fixtures use eight simulated processes.
+export GPUS=8
+
 # Keep the HF route and name lookups inside the fixtures.
 export DELIVERANCE_CKPT_ROOT="$fixtures_dir/ckpts"
 unset DELIVERANCE_MODEL_ROOT

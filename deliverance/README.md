@@ -1,16 +1,16 @@
 # Deliverance
 
-Deliverance is a CUDA backend for expert-parallel mixture-of-experts (MoE) layers. It overlaps the transfer of routed activations with expert computation on eight GPUs. A forward megakernel dispatches assignments to their experts, evaluates the experts and returns weighted outputs. A backward megakernel computes gradients from the state saved during the forward pass.
+Deliverance is a CUDA backend for expert-parallel mixture-of-experts (MoE) layers. It overlaps the transfer of routed activations with expert computation across an expert-parallel group. A forward megakernel dispatches assignments to their experts, evaluates the experts and returns weighted outputs. A backward megakernel computes gradients from the state saved during the forward pass.
 
 The [experiment guide](docs/persistent.md) describes the full-model Megatron benchmarks, comparison methods and interpretation of the reported measurements.
 
 ## Execution model
 
-An assignment is one token routed to one expert. A token routed to eight experts contributes eight rows, including when several experts reside on the same GPU. The source rank retains the mapping from assignment rows to tokens.
+An assignment is one token routed to one expert. A token routed to `K` experts contributes `K` rows, including when several experts reside on the same GPU. The source rank retains the mapping from assignment rows to tokens.
 
-The planner sums assignment counts over experts to form an 8 x 8 traffic matrix. Entry `[s, d]` counts rows sent from source rank `s` to destination rank `d`. Diagonal entries represent local work and require no peer transfer. The planner repeatedly selects a maximum-weight matching of the remaining off-diagonal edges. Each of the seven matchings assigns each rank one outgoing peer and one incoming peer.
+For a group of `P` ranks, the planner sums assignment counts over experts to form a `P x P` traffic matrix. Entry `[s, d]` counts rows sent from source rank `s` to destination rank `d`. Diagonal entries represent local work and require no peer transfer. The planner repeatedly selects a maximum-weight matching of the remaining off-diagonal edges. Each of the `P - 1` matchings assigns each rank one outgoing peer and one incoming peer.
 
-The default `joint` policy prioritizes matchings in descending order of their largest transfer. Ties retain decomposition order. The optional `joint_cut` policy reorders these same matchings to balance cumulative traffic across specified groups of GPUs. The execution policy remains the same across layers. The matching sequence can change with the routing matrix.
+The `joint` scheduler prioritizes eligible matchings in descending order of their largest transfer. Ties retain decomposition order. The same rule applies to every layer. The resulting sequence depends on the current routing matrix.
 
 Local inputs are available immediately. Remote expert work depends on the arrival of its inputs, and a return depends on the corresponding expert output. Shared communication workers prioritize eligible dispatches and issue ready returns when no dispatch is eligible. These dependencies allow computation and communication to proceed concurrently. The amount of overlap depends on the distribution of assignments and the relative costs of computation and transfer.
 
@@ -24,7 +24,9 @@ python -m pip install ./deliverance
 
 The package includes the C++ and CUDA sources. PyTorch compiles and caches the extension on first use. Compilation requires Linux, a C++17 compiler, a CUDA toolkit with `nvcc` support for the target architecture and CUTLASS headers. Set `CUDA_HOME` to the toolkit root and `CUTLASS_INCLUDE` to the directory containing `cutlass/` if automatic discovery fails.
 
-The runtime requires PyTorch symmetric memory, SM80 or later, cooperative launch support and peer access between every pair of GPUs on one node. Use one process per GPU with the same visible device order. Select the local CUDA device before initializing the NCCL process group. All eight ranks must invoke the layers in the same order, including ranks with no outgoing assignments.
+The runtime requires PyTorch symmetric memory, SM80 or later, cooperative launch support and peer access between every pair of GPUs on one node. Use one process per GPU with the same visible device order. Select the local CUDA device before initializing the NCCL process group. All ranks must invoke the layers in the same order, including ranks with no outgoing assignments.
+
+The planner and kernels specialize to the process group size. The current implementation supports 2-32 ranks within one peer-accessible node. A single warp tracks up to 31 remote segments. The planner caps the number of segments per matching at four for 2-8 ranks, two for 9-16 ranks and one for 17-32 ranks. The number of active lanes cannot exceed the number of peers.
 
 ## PyTorch interface
 
@@ -36,11 +38,11 @@ Let `R` denote the number of assignments originating on this rank, `E` the numbe
 | `probabilities` | CUDA FP32 `[R]` | Router weight for each row in the same order |
 | `gate_up` | CUDA BF16 `[E, 2F, H]` | Local gate projection followed by the up projection |
 | `down` | CUDA BF16 `[E, H, F]` | Local down projection |
-| `counts` | CPU integer `[8, 8, E]` | Global assignment counts indexed by source, destination and local expert |
+| `counts` | CPU integer `[P, P, E]` | Global assignment counts indexed by source, destination and local expert |
 
 The caller exchanges counts so every rank supplies the same tensor values. For source rank `s`, the sum of `counts[s]` must equal `R`. The sum of `counts[:, s, :]` gives the number of assignments its experts receive.
 
-Construct one module per layer after process group initialization. Here `ep_group` is the eight-rank expert group. Omitting `cuts` selects `joint`. Passing a nonempty sequence of rank bitmasks through `cuts` selects `joint_cut`.
+Construct one module per layer after process group initialization. The argument `ep_group` determines rank numbering, group size and the dimensions of the routing matrix.
 
 ```python
 import torch
@@ -52,6 +54,10 @@ with torch.inference_mode():
 ```
 
 For an assignment with router weight `p`, the expert applies the down projection to `p * silu(gate) * up` after conversion of this intermediate to BF16. The returned tensor has shape `[R, H]` in the original assignment order. Sum the rows assigned to each source token exactly once. Applying the router weights again would change the model.
+
+### Forward scheduling
+
+Benchmark logs and tables identify the default backend as `deliverance` and the static control as `persistent_mw`. The default `compute_schedule="queue"` assigns each GEMM tile to a compute block through a per-segment atomic counter. Communication blocks remain dedicated to transfers. The `static` control distributes tiles by a fixed stride. Both schedules use the same maximum-weight decomposition, expert layout and backward kernel.
 
 ## Training and memory use
 
@@ -73,7 +79,7 @@ The forward pass saves the BF16 expert input, the BF16 weighted intermediate and
 
 ## Megatron integration
 
-This Megatron checkout supports a single expert-parallel group of eight ranks (EP8), tensor parallelism of one (TP1), dropless routing and bias-free BF16 SwiGLU experts. Select the following options in the model configuration.
+This Megatron checkout supports expert-parallel groups with equal expert counts per rank, tensor parallelism of one (TP1), dropless routing and bias-free BF16 SwiGLU experts. Select the following options in the model configuration.
 
 ```text
 --moe-token-dispatcher-type deliverance
@@ -90,6 +96,6 @@ The Python dispatcher setting is `TransformerConfig.moe_token_dispatcher_type = 
 |---|---|
 | Matching and topology ordering | [Python planner](backend/planner.py), [C++ planner](backend/planner.cpp) |
 | Compilation, symmetric memory and launch preparation | [Runtime](backend/runtime.py), [execution](backend/execution.py) |
-| Forward grid, communication and grouped CUTLASS projections | [CUDA entry point](backend/deliverance.cu), [transport](backend/transport.cuh), [experts](backend/experts.cuh) |
+| Forward grid, communication and grouped CUTLASS projections | [CUDA entry point](backend/deliverance.cu), [transport](backend/transport.cuh), [tile scheduling](backend/queue.cuh), [experts](backend/experts.cuh) |
 | Backward grid and PyTorch differentiation | [Gradient kernel](backend/backward.cuh), [autograd binding](backend/backward.py) |
 | Megatron parameter and dispatcher integration | [Adapter](integration.py) |

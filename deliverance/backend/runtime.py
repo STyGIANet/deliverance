@@ -13,8 +13,19 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-P = 8
-HEADER = 16 * 16 * P * 4
+def validate_ep(ep):
+    if not 2 <= ep <= 32:
+        raise ValueError("Deliverance requires 2-32 ranks per peer group")
+    return ep
+
+
+def group_tuning(tuning, ep):
+    """Fit transfer concurrency to the group's peer and ballot capacity."""
+    validate_ep(ep)
+    m, stages, stripes, lanes, segments = _valid(tuning)
+    while segments * (ep - 1) >= 32:
+        segments //= 2
+    return m, stages, stripes, min(lanes, ep - 1), segments
 
 
 POLICIES = (
@@ -23,7 +34,6 @@ POLICIES = (
     "dispatch_first",
     "ready_dispatch_first",
     "joint",
-    "joint_cut",
 )
 
 
@@ -38,7 +48,7 @@ def _valid(t):
         rows not in (32, 64)
         or stages not in (3, 4)
         or not 1 <= comm <= 16
-        or not 1 <= lanes <= 7
+        or not 1 <= lanes <= 31
         or segments not in (1, 2, 4)
     ):
         raise ValueError(f"Invalid persistent kernel configuration {t}")
@@ -83,7 +93,8 @@ class _TrainArgs(_Args):
 
 
 @functools.lru_cache(None)
-def library(arch, rows, stages, training=False):
+def library(arch, rows, stages, ep, training=False):
+    validate_ep(ep)
     import fcntl
 
     src = Path(__file__).with_name("deliverance.cu")
@@ -106,13 +117,13 @@ def library(arch, rows, stages, training=False):
         raise FileNotFoundError("Set CUTLASS_INCLUDE to the CUTLASS include directory")
     key = hashlib.sha256(
         src.read_bytes()
-        + bytes([training])
+        + bytes([training, ep])
         + b"".join(header.read_bytes() for header in sorted(src.parent.glob("*.cuh")))
         + str(include.resolve()).encode()
         + (include / "cutlass/version.h").read_bytes()
         + subprocess.check_output([nvcc, "--version"])
     ).hexdigest()[:20]
-    so = cache / f"deliverance-{arch}-{rows}-{stages}-{key}.so"
+    so = cache / f"deliverance-ep{ep}-{arch}-{rows}-{stages}-{key}.so"
     with (cache / "deliverance.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not so.exists():
@@ -124,6 +135,7 @@ def library(arch, rows, stages, training=False):
                         "-std=c++17",
                         *(["-DDELIVERANCE_TRAINING"] if training else []),
                         "-I" + str(include),
+                        f"-DDELIVERANCE_EP={ep}",
                         f"-DTILE_ROWS={rows}",
                         f"-DPIPE_STAGES={stages}",
                         "-O3",
@@ -144,6 +156,8 @@ def library(arch, rows, stages, training=False):
         ct.c_int,
         ct.POINTER(_TrainArgs if training else _Args),
     ]
+    lib.pooled_capacity.argtypes = lib.capacity.argtypes
+    lib.launch_pooled.argtypes = lib.launch.argtypes
     if training:
         lib.backward_capacity.argtypes = lib.capacity.argtypes
         lib.launch_backward.argtypes = lib.launch.argtypes
@@ -155,10 +169,19 @@ def check(rc):
         raise RuntimeError(f"Deliverance CUDA error {rc}")
 
 
+@functools.lru_cache(None)
+def pooled_grid(lib, device):
+    """Query the new kernel's own occupancy once per device and specialization."""
+    grid = ct.c_int()
+    with torch.cuda.device(device):
+        check(lib.pooled_capacity(ct.byref(grid)))
+    return grid.value
+
+
 def training_library(arena, tuning):
     key = tuning[:2]
     if getattr(arena, "training_key", None) != key:
-        lib = library(arena.arch, *key, training=True)
+        lib = library(arena.arch, *key, arena.ep, training=True)
         fwd, bwd = ct.c_int(), ct.c_int()
         check(lib.capacity(ct.byref(fwd)))
         check(lib.backward_capacity(ct.byref(bwd)))
@@ -170,10 +193,10 @@ def training_library(arena, tuning):
     return lib, fwd, bwd
 
 
-def state_words(cap, tile_rows, experts):
+def state_words(cap, tile_rows, experts, ep):
     """Two barriers, three queues, FC2 counts, two tickets and two counters per tile."""
-    slots = 4 * (P - 1)
-    return 2 + 4 * slots + 2 + 2 * ((cap + tile_rows - 1) // tile_rows + P * experts)
+    slots = 4 * (ep - 1)
+    return 2 + 4 * slots + 2 + 2 * ((cap + tile_rows - 1) // tile_rows + ep * experts)
 
 
 class Workspace:
@@ -184,15 +207,17 @@ class Workspace:
         self.cap = cap
         self.stream = torch.cuda.current_stream()
         major, minor = torch.cuda.get_device_capability()
-        if major < 8 or dist.get_world_size() != P or dist.get_world_size(group) != P:
-            raise RuntimeError("Requires one eight-GPU EP group and SM80 or later")
+        self.ep = validate_ep(dist.get_world_size(group))
+        self.header = 16 * 16 * self.ep * 4
+        if major < 8:
+            raise RuntimeError("Requires SM80 or later")
         self.arch = f"sm_{major}{minor}"
         self.configure(_TUNING)
         self._allocate(group, h, f, cap, major, minor)
 
     def configure(self, tuning):
-        rows, stages, self.comm, self.lanes, self.segments = tuning
-        self.lib = library(self.arch, rows, stages)
+        rows, stages, self.comm, self.lanes, self.segments = group_tuning(tuning, self.ep)
+        self.lib = library(self.arch, rows, stages, self.ep)
         self.grid = ct.c_int()
         check(self.lib.capacity(ct.byref(self.grid)))
         if (
@@ -207,36 +232,36 @@ class Workspace:
         import torch.distributed._symmetric_memory as symm
 
         device = torch.cuda.current_device()
+        P = self.ep
         details = [None] * P
         import socket
 
-        accessible = all(
-            torch.cuda.can_device_access_peer(device, j)
-            for j in range(P)
-            if j != device
-        )
+        visible = {
+            str(torch.cuda.get_device_properties(j).uuid): j
+            for j in range(torch.cuda.device_count())
+        }
+        own = str(torch.cuda.get_device_properties(device).uuid)
+        reachable = {uid for uid, j in visible.items()
+                     if j == device or torch.cuda.can_device_access_peer(device, j)}
         dist.all_gather_object(
-            details,
-            (socket.gethostname(), device, _TUNING, cap, h, f, accessible),
-            group=group,
+            details, (socket.gethostname(), own, _TUNING, cap, h, f, reachable), group=group
         )
+        members = {v[1] for v in details}
         if (
-            len({(v[0], *v[2:]) for v in details}) != 1
-            or sorted(v[1] for v in details) != list(range(P))
-            or not all(v[-1] for v in details)
+            len({(v[0], *v[2:-1]) for v in details}) != 1
+            or len(members) != P
+            or not all(members <= v[-1] for v in details)
         ):
-            raise RuntimeError(
-                "Deliverance requires EP8 on one host with all pairs peer-accessible"
-            )
+            raise RuntimeError("Expected distinct peer-accessible GPUs on one host")
         if self.rank == 0:
             print(
                 f"deliverance sm_{major}{minor} grid={self.grid.value} stripes={self.comm} concurrent matchings={self.lanes} segments={self.segments} H={h} F={f} rows={cap}",
                 flush=True,
             )
         self.buf = symm.empty(
-            HEADER + cap * (4 * h + 4), dtype=torch.uint8, device="cuda"
+            self.header + cap * (4 * h + 4), dtype=torch.uint8, device="cuda"
         )
-        self.buf[:HEADER].zero_()
+        self.buf[:self.header].zero_()
         self.handle = symm.rendezvous(self.buf, group=group)
         if len(self.handle.buffer_ptrs) != P or not all(self.handle.buffer_ptrs):
             raise RuntimeError("Symmetric memory did not map all peer buffers")
@@ -246,7 +271,7 @@ class Workspace:
         self.hidden = torch.empty((cap, f), device="cuda", dtype=torch.bfloat16)
         self.result = torch.empty((cap, h), device="cuda", dtype=torch.bfloat16)
         self.output = (
-            self.buf[HEADER + 2 * cap * h : HEADER + 4 * cap * h]
+            self.buf[self.header + 2 * cap * h : self.header + 4 * cap * h]
             .view(torch.bfloat16)
             .view(cap, h)
         )

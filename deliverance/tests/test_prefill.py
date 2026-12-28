@@ -14,6 +14,21 @@ from deliverance.tbo import (
 )
 
 
+def test_deliverance_benchmark_identity():
+    from deliverance.methods import COMPUTE_SCHEDULES, METHODS, TRAIN_METHODS
+    from deliverance.prefill import verify_launches
+
+    assert METHODS.count("deliverance") == TRAIN_METHODS.count("deliverance") == 1
+    assert COMPUTE_SCHEDULES["deliverance"] == "queue"
+    assert COMPUTE_SCHEDULES["persistent_mw"] == "static"
+    dispatcher = SimpleNamespace(persistent_runs=2, pooled_runs=2)
+    bank = {"deliverance": [dispatcher]}
+    verify_launches(bank, 2)
+    dispatcher.pooled_runs = 0
+    with pytest.raises(RuntimeError, match="Missing pooled launches"):
+        verify_launches(bank, 2)
+
+
 def test_request_cut():
     assert request_cut([4, 9, 1, 10]) == 12
     assert request_cut([1, 100]) == 50
@@ -223,7 +238,7 @@ def test_prefill_context_limits():
     flags = "--max-position-embeddings 40960 --num-layers 94 --num-query-groups 4 --kv-channels 128".split()
 
     def check(lengths, limit=8192, budget=16384, kv=4):
-        return check_context(lengths, flags, limit=limit, budget=budget, kv_gib=kv)
+        return check_context(lengths, flags, limit=limit, budget=budget, kv_gib=kv, ep=8)
 
     assert check([8191] * 16)["max_with_output"] == 8192
     with pytest.raises(ValueError, match="positions"):
@@ -247,12 +262,12 @@ def test_isolated_prefill_report(tmp_path):
     profile = tmp_path / "calibrate"
     profile.mkdir()
     (profile / "transfer.json").write_text(json.dumps({"policy": "joint"}))
-    (profile / "rank-cuts.json").write_text("{}")
+    (profile / "placement.json").write_text("{}")
     (tmp_path / "context.json").write_text(json.dumps({"lengths": [12, 20]}))
     for name in (*METHODS, "tbo_prefill"):
         run = tmp_path / name
         run.mkdir()
-        (run / "rank-cuts.json").write_text("{}")
+        (run / "placement.json").write_text("{}")
         for file, reps in (("warmup.csv", [-1]), ("trials.csv", [0, 1])):
             with (run / file).open("w") as f:
                 for rep in reps:
@@ -276,6 +291,10 @@ def test_isolated_prefill_report(tmp_path):
     with (tmp_path / "results.tsv").open() as f:
         results = list(csv.DictReader(f, delimiter="\t"))
     assert len(results) == len(METHODS) + 1
+    assert sum(r["baseline"] == "deliverance" for r in results) == 1
+    with (tmp_path / "effects.tsv").open() as f:
+        effects = {r["effect"] for r in csv.DictReader(f, delimiter="\t")}
+    assert {"deliverance_vs_joint", "deliverance_vs_tbo"} <= effects
     assert all(
         float(r["median_ms"]) == 10.5 and float(r["first_warmup_ms"]) == 999
         for r in results

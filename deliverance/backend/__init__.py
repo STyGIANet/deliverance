@@ -4,16 +4,15 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from ..topology import pack_cuts
 from .execution import execute
 from .planner import prepare
-from .runtime import P, configure_kernel, current_tuning
+from .runtime import validate_ep, configure_kernel, current_tuning
 
 __all__ = ["Deliverance", "configure_kernel", "current_tuning"]
 
 
 class Deliverance:
-    """One EP8 MoE layer. All ranks must call in the same order with identical counts.
+    """One EP MoE layer. All ranks must call in the same order with identical counts.
 
     Inputs are sorted by destination rank, then local expert. Each output row
     includes its router probability. The caller owns token permutation and reduction.
@@ -21,18 +20,17 @@ class Deliverance:
 
     persistent_policy = "joint"
 
-    def __init__(self, group=None, *, cuts=()):
+    def __init__(self, group=None, *, compute_schedule="queue"):
         if not dist.is_initialized():
             raise RuntimeError(
                 "Initialize torch.distributed before creating Deliverance"
             )
+        if compute_schedule not in ("static", "queue"):
+            raise ValueError("Expected static or queue compute scheduling")
+        self.compute_schedule = compute_schedule
         self.ep_group = dist.group.WORLD if group is None else group
-        if dist.get_world_size(self.ep_group) != P or dist.get_world_size() != P:
-            raise ValueError("Deliverance requires a single EP8 group")
+        self.ep_size = validate_ep(dist.get_world_size(self.ep_group))
         self.ep_rank = dist.get_rank(self.ep_group)
-        self.persistent_cuts = pack_cuts(tuple(cuts))
-        if self.persistent_cuts:
-            self.persistent_policy = "joint_cut"
 
     def __call__(self, x, probabilities, gate_up, down, counts):
         """Run BF16 SwiGLU with FP32 probabilities and CPU counts[src,dst,expert]."""
@@ -52,13 +50,13 @@ class Deliverance:
             )
         counts = np.asarray(counts)
         if (
-            counts.shape != (P, P, n)
+            counts.shape != (self.ep_size, self.ep_size, n)
             or counts.dtype.kind not in "iu"
             or counts.min() < 0
             or counts.max() >= 2**30
         ):
             raise ValueError(
-                "Expected nonnegative integer CPU counts[8,8,E] within the plan index range"
+                "Expected nonnegative integer CPU counts[EP,EP,E] within the plan index range"
             )
         self.num_local_experts = n
         self.num_global_tokens_per_expert = np.ascontiguousarray(counts, dtype=np.int64)

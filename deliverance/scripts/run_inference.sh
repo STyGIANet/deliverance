@@ -1,18 +1,18 @@
 #!/bin/bash
 
 ########################################
-# Qwen3 EP8 prefill
+# Qwen3 EP prefill
 ########################################
 
-# Matching order: joint (largest first) or joint_cut (topology-aware).
-export DELIVERANCE_POLICY=${DELIVERANCE_POLICY:-joint}
+# Use all visible GPUs by default. Select 2-32 peer ranks dividing the expert count.
+export GPUS=${GPUS:-}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(realpath -m "${OUT:-$ROOT/local/prefill-$(date +%Y%m%d-%H%M%S)}")
 MODEL=${MODEL:-qwen3-30b-a3b}
 DATASETS=(${MODES:-longbench_qasper mixed_short_long longbench_multi_news longbench_gov_report longbench_hotpotqa})
 ADVENT_CUTLASS="$HOME/.venv/pycu130/lib/python3.12/site-packages/flashinfer/data/cutlass/include"
 CHECK_ARGS=(--replay-only)
-METHODS=(stock tbo_prefill bvn original_mw persistent_mw_serial persistent_mw_fixed persistent_mw)
+METHODS=(stock tbo_prefill bvn original_mw persistent_mw_serial persistent_mw_fixed persistent_mw deliverance)
 export PREFILL_WARMUP=${PREFILL_WARMUP:-5}
 export MAX_CONTEXT=8192
 export RANK_TOKENS=16384
@@ -22,7 +22,6 @@ DEFAULT_PROMPTS=/depot/shared/datasets/moe-inference-datasets
 PROMPT_ROOT=${DELIVERANCE_DATASET_ROOT:-$DEFAULT_PROMPTS}
 export LONGBENCH=${LONGBENCH:-/depot/shared/datasets/sources/longbench/data}
 export FULL_REPS=${FULL_REPS:-32}
-export SAMPLES=${SAMPLES:-16}
 CHECKPOINT="$DELIVERANCE_CKPT_ROOT/$MODEL"
 PY_ENV=${VIRTUAL_ENV:-$CONDA_PREFIX}
 
@@ -44,8 +43,17 @@ if [[ -z "$PY_ENV" ]] || ! python -I -c 'import os, sys; sys.exit(os.path.realpa
 	exit 1
 fi
 
-if [[ ! -s "$CHECKPOINT/deliverance_model.json" || $SAMPLES -lt 8 || $FULL_REPS -lt 1 || $PREFILL_WARMUP -lt 1 ]];then
-	echo "Need a converted Qwen3 MoE checkpoint at $CHECKPOINT, at least 8 prompts and positive FULL_REPS and PREFILL_WARMUP"
+if [[ -z "$GPUS" ]];then
+	GPUS=$(python -c 'import torch; print(torch.cuda.device_count())')
+fi
+if [[ ! "$GPUS" =~ ^[1-9][0-9]*$ || $GPUS -lt 2 || $GPUS -gt 32 ]];then
+	echo "Set GPUS to the number of peer-accessible GPUs (2-32)"
+	exit 1
+fi
+export SAMPLES=${SAMPLES:-$((2 * GPUS))}
+
+if [[ ! -s "$CHECKPOINT/deliverance_model.json" || $SAMPLES -lt $GPUS || $FULL_REPS -lt 1 || $PREFILL_WARMUP -lt 1 ]];then
+	echo "Need a converted Qwen3 MoE checkpoint at $CHECKPOINT, at least $GPUS prompts and positive FULL_REPS and PREFILL_WARMUP"
 	exit 1
 fi
 
@@ -135,16 +143,16 @@ done
 ########################################
 
 python -m deliverance.exclusive timeout --foreground --kill-after=20s 10m \
-	python -m torch.distributed.run --standalone --nproc-per-node 8 \
+	python -m torch.distributed.run --standalone --nproc-per-node "$GPUS" \
 	--module deliverance.tests "${CHECK_ARGS[@]}" 2>&1 | tee "$OUT/replay.log"
 STATUS=("${PIPESTATUS[@]}")
 if [[ ${STATUS[0]} != 0 || ${STATUS[1]} != 0 ]];then
-	echo "EP8 validation failed. See $OUT/replay.log"
+	echo "EP validation failed. See $OUT/replay.log"
 	exit 1
 fi
 
 ########################################
-# One fresh EP8 process group per method
+# One fresh EP process group per method
 ########################################
 
 OFFSET=0
@@ -168,12 +176,12 @@ for dataset in "${DATASETS[@]}";do
 			exit 1
 		fi
 		unset DELIVERANCE_TUNING
-		if [[ "$method" == persistent_* ]];then
+		if [[ "$method" == deliverance || "$method" == persistent_* ]];then
 			export DELIVERANCE_TUNING="$RUN/calibrate/tuning.json"
 		fi
 		echo "Running $MODEL on $dataset with $method"
 		python -m deliverance.exclusive bash deliverance/scripts/run_moe_inference.sh \
-			--model "$MODEL" --dataset "$RUN/prompts.jsonl" \
+			--model "$MODEL" --ep "$GPUS" --gpus "$GPUS" --dataset "$RUN/prompts.jsonl" \
 			--dispatcher alltoall --samples "$SAMPLES" --max-new-tokens 1 --max-seq-length "$MAX_CONTEXT" --kv-cache-gb "$KV_GIB" \
 			--output "$DELIVERANCE_FULL_FORWARD/results.json" -- --seed 1234 --seq-length "$MAX_CONTEXT" --moe-grouped-gemm \
 			--inference-dynamic-batching-max-tokens "$RANK_TOKENS" --inference-dynamic-batching-block-size 256 \

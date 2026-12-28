@@ -1,5 +1,6 @@
-"""Calibrate the EP8 backend on the loaded checkpoint before timing."""
+"""Calibrate the EP backend on the loaded checkpoint before timing."""
 
+import csv
 import json
 import random
 
@@ -8,9 +9,10 @@ import torch
 import torch.distributed as dist
 
 from deliverance.controls import make_bank
+from deliverance.methods import MEGAKERNEL_METHODS
 
 # The search is internal. Each complete model run consumes one frozen winner.
-CANDIDATES = tuple(
+_CANDIDATES = tuple(
     (m, stages, stripes, lanes, segments)
     for m in (32, 64)
     for stages in (3, 4)
@@ -27,6 +29,12 @@ CANDIDATES = tuple(
         (8, 4, 4),
     )
 )
+
+
+def candidates(ep):
+    from deliverance.backend.runtime import group_tuning
+
+    return tuple(dict.fromkeys(group_tuning(t, ep) for t in _CANDIDATES))
 
 
 def timed(call):
@@ -48,22 +56,36 @@ def tune(inputs, layers, bank):
     """Use two real layers from the first batch. Keep routing fixed during each sweep."""
     from deliverance import configure_kernel
 
-    trials = {c: {i: [] for i in inputs} for c in CANDIDATES}
+    configs = candidates(dist.get_world_size())
+    trials = {c: {i: [] for i in inputs} for c in configs}
     for layer, x in inputs.items():
         model = layers[layer]
         probs, mask = model.route(x)
 
         if dist.get_rank() == 0:
             print(
-                f"Checking and timing {len(CANDIDATES)} configurations on layer {layer + 1}",
+                f"Checking and timing {len(configs)} configurations on layer {layer + 1}",
                 flush=True,
             )
 
-        def run(d):
+        def run(d, verify=False):
             model.token_dispatcher = d
             packed, weights = model.preprocess(x, probs, mask)
             if d.use_decomposed:
                 output = d.dispatch_compute_combine(packed, weights, model.experts)
+                if verify:
+                    # Compare packed BF16 rows before the token reduction.
+                    d.compute_schedule = "queue"
+                    try:
+                        candidate = d.dispatch_compute_combine(packed, weights, model.experts)
+                    finally:
+                        d.compute_schedule = "static"
+                    mismatch = (candidate.view(torch.int16) != output.view(torch.int16)).sum()
+                    dist.all_reduce(mismatch, op=dist.ReduceOp.SUM)
+                    if mismatch.item():
+                        raise RuntimeError(
+                            f"Layer {layer + 1} queue {key} differs from static joint"
+                        )
             else:
                 dispatched = model.dispatch(packed, weights)
                 expert_output, _ = model.routed_experts_compute(*dispatched)
@@ -76,10 +98,10 @@ def tune(inputs, layers, bank):
         # Changing configuration, compilation and the validation call are untimed.
         rng = np.random.default_rng(14026 + layer)
         for block in range(3):
-            for i in rng.permutation(len(CANDIDATES)):
-                key = CANDIDATES[i]
+            for i in rng.permutation(len(configs)):
+                key = configs[i]
                 configure_kernel(key)
-                y = run(d)
+                y = run(d, verify=block == 0)
                 if block == 0:
                     err = (
                         y.float() - ref.float()
@@ -121,20 +143,33 @@ def tune(inputs, layers, bank):
     }
 
 
+def save_tile_bounds(out, dispatchers, tile):
+    """Lower bound on GEMM row tiles with free aggregation, ignoring arrival times."""
+    counts = np.stack([
+        np.asarray(d.num_global_tokens_per_expert, dtype=np.int64).reshape(
+            len(d.demand), len(d.demand), -1
+        )
+        for d in dispatchers
+    ])
+    if not np.array_equal(counts.sum(-1), np.stack([d.demand for d in dispatchers])):
+        raise ValueError("Inconsistent expert counts in calibration")
+    separated = ((counts + tile - 1) // tile).sum((1, 3))
+    merged = ((counts.sum(1) + tile - 1) // tile).sum(2)
+    np.savez_compressed(out / "expert_counts.npz", counts=counts)
+    with (out / "tile_bounds.tsv").open("w") as f:
+        writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+        writer.writerow(["layer", "tile_rows", "source_tiles", "minimum_tiles",
+                         "peak_source_tiles", "peak_minimum_tiles"])
+        for layer, (x, y) in enumerate(zip(separated, merged, strict=True), 1):
+            writer.writerow([layer, tile, x.sum(), y.sum(), x.max(), y.max()])
+
+
 class Calibration:
     """Select one common transfer configuration per layer before measurement."""
 
     def __init__(self, layers, bank, out):
         self.layers, self.bank, self.out = layers, bank, out
-        self.policy = bank["persistent_mw"][0].persistent_policy
         self.probes = make_bank(layers, ("persistent_mw",))
-        for probe, dispatcher in zip(
-            self.probes["persistent_mw"], bank["persistent_mw"], strict=True
-        ):
-            if dispatcher.persistent_policy != self.policy:
-                raise ValueError("Expected one scheduling policy across all layers")
-            probe.persistent_policy = self.policy
-            probe.persistent_cuts = dispatcher.persistent_cuts
         self.phase = "capture"
         self.step = 0
         self.jobs = [None]
@@ -252,10 +287,11 @@ class Calibration:
         )
         choices = [self.configs[i] for i in scores.argmin(0).tolist()]
         if dist.get_rank() == 0:
+            save_tile_bounds(self.out, self.probes["persistent_mw"], choices[0][0])
             (self.out / "transfer.json").write_text(
                 json.dumps(
                     dict(
-                        policy=self.policy,
+                        policy="joint",
                         jobs=self.jobs,
                         max_rank_ms=times.tolist(),
                         selected=choices,
@@ -264,7 +300,7 @@ class Calibration:
                 )
             )
         for name, dispatchers in self.bank.items():
-            if name.startswith("persistent_"):
+            if name in MEGAKERNEL_METHODS:
                 for dispatcher, config in zip(dispatchers, choices, strict=True):
                     dispatcher.persistent_tuning = config
         for hook in self.hooks:
@@ -272,6 +308,6 @@ class Calibration:
         self.probes.clear()
         if dist.get_rank() == 0:
             print(
-                f"Deliverance MW uses {self.policy} on every layer. Transfer settings frozen.",
+                "Deliverance MW uses joint on every layer. Transfer settings frozen.",
                 flush=True,
             )

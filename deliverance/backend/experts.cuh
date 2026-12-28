@@ -101,7 +101,7 @@ __device__ __forceinline__ void gemm(Storage &storage, const BF *x, const BF *w,
   }
 }
 
-template <bool First>
+template <bool First, bool Single = false>
 __device__ __forceinline__ void grouped(const Args &a, Storage &panels, int k, int worker,
                                         int workers) {
   Round r = a.plan[k];
@@ -145,10 +145,12 @@ __device__ __forceinline__ void grouped(const Args &a, Storage &panels, int k, i
     // Only remote projections have a cross-block reader during the grid.
     // Retain the shared-storage barrier for the next mainloop iteration.
     if (!First && (!k || a.serial == 2)) {
+      if constexpr (Single) return;
       __syncthreads();
       continue;
     }
     int *completed = (!First && a.ready && k) ? queue_base(a) + Completed + k - 1 : nullptr;
     finish_tile(progress(a, r.recv + row, r.src, e, First ? 0 : 1), completed, cols);
+    if constexpr (Single) return;
   }
 }

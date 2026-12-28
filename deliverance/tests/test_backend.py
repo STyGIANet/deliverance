@@ -1,6 +1,5 @@
-"""EP8 cooperative grid checks, including zero traffic, asymmetric tails and workspace changes."""
+"""EP cooperative grid checks, including zero traffic, asymmetric tails and workspace changes."""
 
-import itertools
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,7 +7,6 @@ import torch
 import torch.distributed as dist
 
 from deliverance import Deliverance
-from deliverance.topology import pack_cuts
 from megatron.core.transformer.moe.decomposition import (
     greedy_maxweight_decompose,
     order_largest_first,
@@ -17,16 +15,16 @@ from deliverance.backend.execution import execute
 from deliverance.backend.planner import make_plan
 
 
-def cases():
+def cases(ep=8):
     rng = np.random.default_rng(483)
-    ragged = rng.integers(0, 13, size=(8, 8, 3))
+    ragged = rng.integers(0, 13, size=(ep, ep, 3))
     ragged[0, 1, 2] = 65
     ragged[1, 0, 0] = 63
-    ragged[3, :, 1] = 0
+    ragged[-1, :, 1] = 0
     local = np.zeros_like(ragged)
-    local[np.arange(8), np.arange(8), 1] = 1
+    local[np.arange(ep), np.arange(ep), 1] = 1
     hot = np.zeros_like(ragged)
-    hot[:, 3, 2] = 129
+    hot[:, min(3, ep - 1), 2] = 129
     return [local, ragged, hot, np.zeros_like(hot), ragged]
 
 
@@ -148,7 +146,7 @@ def test_compact_tile_counters():
                                 tile = row // m + src * experts + e
                                 assert tile not in used
                                 assert 116 + 2 * tile + 1 < state_words(
-                                    peak, m, experts
+                                    peak, m, experts, len(demand)
                                 )
                                 used.add(tile)
                             start = end
@@ -220,11 +218,11 @@ def test_native_ep8_planner():
 
 def _snapshot(meta, x, f, *, clone):
     """Copy first-pass diagnostics on the launch stream before arena reuse."""
-    from deliverance.backend.runtime import HEADER, workspace
+    from deliverance.backend.runtime import workspace
 
     h = x.size(1)
     arena = workspace(meta.ep_group, h, f, 1)
-    payload = arena.buf[HEADER:]
+    payload = arena.buf[arena.header:]
     nbytes = arena.cap * h * 2
     n = int(meta.demand[:, meta.ep_rank].sum())
     data = (
@@ -251,7 +249,7 @@ def _inspect_replay(meta, x, p, first, last, a, b):
 
     def mask(sizes):
         return (
-            torch.arange(8, device=x.device).repeat_interleave(
+            torch.arange(len(sizes), device=x.device).repeat_interleave(
                 torch.tensor(sizes, device=x.device), output_size=sum(sizes)
             )
             != r
@@ -282,27 +280,28 @@ def _inspect_replay(meta, x, p, first, last, a, b):
         if label == "replay":
             diffs["fc1_vs_first"] = differences(hidden, first[2])
             diffs["remote_fc2_vs_first"] = differences(result[src], first[3][src])
-        print(f"EP8 rank={r} {label} buffer byte differences {diffs}", flush=True)
+        print(f"EP rank={r} {label} buffer byte differences {diffs}", flush=True)
 
 
 @torch.no_grad()
 def test_persistent_replay():
-    if not dist.is_initialized() or dist.get_world_size() != 8:
+    if not dist.is_initialized() or dist.get_world_size() < 2:
         import pytest
 
-        pytest.skip("Requires an initialized eight-rank EP group")
+        pytest.skip("Requires an initialized multi-rank EP group")
     rank = dist.get_rank()
+    ep = dist.get_world_size()
     h, f = 256, 192
     generator = torch.Generator(device="cuda").manual_seed(32)
 
     def tensor(*shape):
         return (torch.randn(*shape, generator=generator, device="cuda") / 16).bfloat16()
 
-    w1, w2 = tensor(8, 3, 2 * f, h), tensor(8, 3, h, f)
+    w1, w2 = tensor(ep, 3, 2 * f, h), tensor(ep, 3, h, f)
     weights = tuple(w1[rank].unbind()) + tuple(w2[rank].unbind())
-    layer = Deliverance(cuts=(3, 12, 15, 48, 63))
+    layer = Deliverance()
     names = ("local", "ragged", "hot", "empty", "ragged-after-empty")
-    for name, counts in zip(names, cases(), strict=True):
+    for name, counts in zip(names, cases(ep), strict=True):
         d = counts.sum(2)
         meta = SimpleNamespace(
             ep_group=dist.group.WORLD,
@@ -322,7 +321,7 @@ def test_persistent_replay():
         p = torch.linspace(0, 1, rows, device="cuda")
         expected = torch.empty_like(x)
         start = 0
-        for peer in range(8):
+        for peer in range(ep):
             for expert, count in enumerate(counts[rank, peer]):
                 sl = slice(start, start + count)
                 start += count
@@ -347,9 +346,16 @@ def test_persistent_replay():
         policy_mismatch += (
             (packaged.view(torch.int16) != a.view(torch.int16)).sum().int()
         )
+        meta.compute_schedule = "queue"
+        meta.persistent_policy = "joint"
+        prepare(meta)
+        for data, reference in ((x, a), (-x, intervening), (x, a)):
+            result = execute(meta, data, p, weights)
+            policy_mismatch += (result.view(torch.int16) != reference.view(torch.int16)).sum().int()
+        assert meta.pooled_runs == 3
+        meta.compute_schedule = "static"
         for policy in POLICIES[1:]:
             meta.persistent_policy = policy
-            meta.persistent_cuts = 0x0FC0300C03
             prepare(meta)
             for data, reference in ((-x, intervening), (x, a)):
                 result = execute(meta, data, p, weights)
@@ -369,7 +375,7 @@ def test_persistent_replay():
         alternate = torch.cuda.Stream()
         alternate.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(alternate):
-            meta.persistent_policy = "joint_cut"
+            meta.persistent_policy = "joint"
             prepare(meta)
             borrowed = execute(meta, -x, p, weights, borrow_output=True)
             saved = borrowed.clone()
@@ -402,7 +408,7 @@ def test_persistent_replay():
                     different & (b.view(torch.int16) == intervening.view(torch.int16))
                 ).sum()
                 print(
-                    f"EP8 {name} rank={rank} relative_l2={[v.item() for v in errors]} "
+                    f"EP {name} rank={rank} relative_l2={[v.item() for v in errors]} "
                     f"changed={len(idx)} rows={idx[:, 0].unique()[:16].tolist()} "
                     f"first_coordinates={idx[:6].tolist()} matches_intervening={stale.item()}",
                     flush=True,
@@ -416,26 +422,10 @@ def test_persistent_replay():
 
 
 def test_joint_calibration(tmp_path, monkeypatch):
-    from deliverance.methods import scheduling_policy
-    import pytest
-
-    monkeypatch.delenv("DELIVERANCE_POLICY", raising=False)
-    assert scheduling_policy() == "joint"
-    _check_calibration(tmp_path, monkeypatch, scheduling_policy())
-    monkeypatch.setenv("DELIVERANCE_POLICY", "joint_cut")
-    assert scheduling_policy() == "joint_cut"
-    _check_calibration(tmp_path, monkeypatch, scheduling_policy())
-    monkeypatch.setenv("DELIVERANCE_POLICY", "unknown")
-    with pytest.raises(ValueError, match="DELIVERANCE_POLICY"):
-        scheduling_policy()
-
-
-def _check_calibration(tmp_path, monkeypatch, policy):
     """Only transfer settings vary by layer. The fixed-order control stays separate."""
     import json
     from unittest.mock import patch
     import deliverance.calibration as f
-    from deliverance.prefill import configure_schedule
     from deliverance.methods import METHODS
     from deliverance.backend.runtime import _TUNING
     from megatron.core.transformer.moe.token_dispatcher import MoEDeliveranceDispatcher
@@ -447,15 +437,16 @@ def _check_calibration(tmp_path, monkeypatch, policy):
             m: [object.__new__(MoEDeliveranceDispatcher) for _ in layers]
             for m in methods
         }
+        for d in result.get("persistent_mw", []):
+            d.num_global_tokens_per_expert = cases(4)[1]
+            d.demand = d.num_global_tokens_per_expert.sum(2)
         for d in result.get("persistent_mw_fixed", []):
             d.persistent_policy = "fixed"
         return result
 
     b = bank(layers)
     assert MoEDeliveranceDispatcher.persistent_policy == "joint"
-    configure_schedule(b, 3)
-    assert all(d.persistent_cuts == 3 for d in b["persistent_mw_fixed"])
-
+    assert MoEDeliveranceDispatcher.compute_schedule == "queue"
     class Event:
         def __init__(self, enable_timing):
             pass
@@ -494,8 +485,7 @@ def _check_calibration(tmp_path, monkeypatch, policy):
             for i, l in enumerate(layers):
                 l(0)
                 assert c.phase == "transfer"
-                assert l.token_dispatcher.persistent_policy == policy
-                assert l.token_dispatcher.persistent_cuts == 3
+                assert l.token_dispatcher.persistent_policy == "joint"
                 assert l.token_dispatcher.persistent_tuning == key
                 c.events[-1][0].ms = 1.0 + (
                     c.configs[i % len(c.configs)] != key
@@ -503,12 +493,14 @@ def _check_calibration(tmp_path, monkeypatch, policy):
                     else key == c.configs[0]
                 )
             c.finish()
+        assert np.load(out / "expert_counts.npz")["counts"].shape == (4, 4, 4, 3)
+        assert len((out / "tile_bounds.tsv").read_text().splitlines()) == 5
         assert not (out / "policy.json").exists()
-        assert json.loads((out / "transfer.json").read_text())["policy"] == policy
-        for name in ("persistent_mw", "persistent_mw_serial", "persistent_mw_fixed"):
+        assert json.loads((out / "transfer.json").read_text())["policy"] == "joint"
+        for name in ("deliverance", "persistent_mw", "persistent_mw_serial", "persistent_mw_fixed"):
             for i, d in enumerate(b[name]):
                 assert d.persistent_policy == (
-                    "fixed" if name.endswith("_fixed") else policy
+                    "fixed" if name.endswith("_fixed") else "joint"
                 )
                 assert d.persistent_tuning == candidates[i % 2]
         assert all(not l._forward_hooks and not l._forward_pre_hooks for l in layers)
@@ -534,7 +526,6 @@ def test_joint_tiled_layout():
                         n,
                         (m, 3, 4, 4, seg),
                         tiled=True,
-                        cuts=0x3F300F0C03,
                     )
                     plan = packed[: 8 * size].numpy().reshape(size, 8)
                     meta = packed[8 * size :].numpy().reshape(size, 2, n)
@@ -573,87 +564,6 @@ def test_joint_tiled_layout():
                         )
 
 
-def test_order_oracle():
-
-    from deliverance.topology import cuts_from_text
-
-    table = "\n".join(
-        "GPU"
-        + str(i)
-        + " "
-        + " ".join(
-            "X"
-            if i == j
-            else "PIX"
-            if i // 2 == j // 2
-            else "NODE"
-            if i // 4 == j // 4
-            else "SYS"
-            for j in range(8)
-        )
-        for i in range(8)
-    )
-    cuts = cuts_from_text(table, list(range(8)))
-    assert cuts == [3, 12, 15, 48, 63]
-    assert cuts_from_text(table, [0, 2, 1, 3, 4, 5, 6, 7]) == [5, 10, 15, 48, 63]
-    for c in cases():
-        initial, optimal = verify_order(c.sum(2), cuts)
-        assert optimal <= initial
-
-
-ORDERS = np.array(list(itertools.permutations(range(7))), dtype=np.int8)
-
-
-def directed_groups(cuts):
-    for mask in cuts:
-        for m in (mask, mask ^ 255):
-            yield m, ((m >> np.arange(8)) & 1).astype(bool)
-
-
-def service(demand, plan, cuts):
-    # A column is one directed resource, a row is one matching.
-    src = np.arange(8)
-    return np.stack(
-        [
-            (demand[src, plan] * (inside[src] & ~inside[plan])).sum(1)
-            for _, inside in directed_groups(cuts)
-        ],
-        axis=1,
-    )
-
-
-def discrepancy(load):
-    # Integer objective used in planner.cpp, scaled by seven.
-    size = np.arange(1, 8)[:, None]
-    delta = 7 * load.cumsum(-2) - size * load.sum(-2, keepdims=True)
-    return np.abs(delta).max(-1).sum(-1)
-
-
-def verify_order(demand, cuts):
-    from deliverance.backend.planner import host_plan
-
-    # Only totals are needed by the matching solver. No compute cost is inferred.
-    def plan(mask):
-        return host_plan(demand, demand[:, :, None], 0, 1, (32, 3, 4, 4, 1), cuts=mask)[
-            0
-        ]
-
-    base = plan(0)
-    chosen = plan(pack_cuts(cuts))
-    if sorted(map(tuple, base)) != sorted(map(tuple, chosen)):
-        raise ValueError("Matching set changed")
-    if not cuts:
-        return 0, 0
-    load = service(demand, base, cuts)
-    exact = discrepancy(load[ORDERS]).min()
-    score = discrepancy(service(demand, chosen, cuts))
-    if score != exact:
-        raise ValueError(
-            f"Native score {score} differs from exhaustive minimum {exact}"
-        )
-    return int(discrepancy(load)), int(score)
-
-
 def test_deliverance_backend_contract():
     import pytest
 
@@ -690,8 +600,10 @@ def test_deliverance_backend_contract():
             )
         )
         assert config.moe_token_dispatcher_type == "deliverance"
+    for ep in (2, 4, 8, 16):
+        TransformerConfig(**(params | dict(expert_model_parallel_size=ep)))
     for override in [
-        dict(expert_model_parallel_size=4),
+        dict(expert_model_parallel_size=1),
         dict(moe_grouped_gemm=False),
         dict(add_bias_linear=True),
         dict(moe_decomposed_coalesce_tokens=128),
@@ -708,10 +620,12 @@ def test_deliverance_package_contract(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
     monkeypatch.setattr(dist, "get_rank", lambda group: 2)
-    assert Deliverance(group=object()).persistent_policy == "joint"
-    layer = Deliverance(group=object(), cuts=(3, 12))
-    assert layer.persistent_policy == "joint_cut"
-    assert layer.persistent_cuts == 0x0C03
+    layer = Deliverance(group=object())
+    assert layer.persistent_policy == "joint"
+    assert layer.compute_schedule == "queue"
+    assert Deliverance(group=object(), compute_schedule="static").compute_schedule == "static"
+    with pytest.raises(ValueError, match="compute scheduling"):
+        Deliverance(group=object(), compute_schedule="invalid")
     assert layer.ep_rank == 2
     monkeypatch.setattr(runtime, "_TUNING", (32, 3, 4, 4, 2))
     assert current_tuning() == (32, 3, 4, 4, 2)
@@ -724,7 +638,9 @@ def test_deliverance_package_contract(monkeypatch):
             np.zeros((8, 8, 3), dtype=np.int64),
         )
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
-    with pytest.raises(ValueError, match="EP8"):
+    assert Deliverance().ep_size == 4
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    with pytest.raises(ValueError, match="peer group"):
         Deliverance()
 
 
@@ -757,9 +673,8 @@ def test_training_plan():
                             3,
                             (m, 3, 4, 4, segments),
                             tiled=tiled,
-                            cuts=0x3F300F0C03 if tiled else 0,
                         )
-                        extended, rows = training_plan(plan, 3, segments)
+                        extended, rows = training_plan(plan, 3, segments, len(counts))
                         assert rows == counts[:, rank].sum()
                         torch.testing.assert_close(extended[: len(plan)], plan)
                         num = 1 + 7 * segments
@@ -839,34 +754,39 @@ def test_training_weight_layouts():
 
 
 def test_standalone_training():
-    """Real EP8 forward plus standalone backward against independent source-side autograd."""
-    if not dist.is_initialized() or dist.get_world_size() != 8:
+    """Real EP forward plus standalone backward against independent source-side autograd."""
+    if not dist.is_initialized() or dist.get_world_size() < 2:
         import pytest
 
-        pytest.skip("Requires an initialized eight-rank EP group")
+        pytest.skip("Requires an initialized multi-rank EP group")
     rank = dist.get_rank()
-    layer = Deliverance(cuts=(3, 12, 15, 48, 63))
-    for width in (64, 192):
-        _distributed_gradients(layer, rank, "cuda", width)
-    assert layer.deliverance_backwards == 8
+    layer = Deliverance()
+    for mode in ("static", "queue"):
+        layer.compute_schedule = mode
+        for width in (64, 192):
+            before = getattr(layer, "deliverance_backwards", 0)
+            _distributed_gradients(layer, rank, "cuda", width)
+            # Two routes, each differentiated twice to check replay.
+            assert layer.deliverance_backwards - before == 4, (mode, width)
 
 
 def _distributed_gradients(layer, rank, device, width):
+    ep = dist.get_world_size()
     generator = torch.Generator(device=device).manual_seed(918)
     weights = [
         (torch.randn(*shape, device=device, generator=generator) / 16)
         .bfloat16()
         .requires_grad_()
-        for shape in [(8, 3, 2 * width, 128), (8, 3, 128, width)]
+        for shape in [(ep, 3, 2 * width, 128), (ep, 3, 128, width)]
     ]
     local = [w[rank].detach().clone().requires_grad_() for w in weights]
     pending = []
     # Reuse the same layer before backward and mutate the caller's counts.
     # The second route leaves several ranks with no local expert work.
-    sparse = cases()[1]
+    sparse = cases(ep)[1]
     sparse[1, :, :] = 0
     sparse[:, :, 1] = 0
-    for counts in (sparse, cases()[2]):
+    for counts in (sparse, cases(ep)[2]):
         sizes = counts[rank].ravel().tolist()
         x = torch.randn(
             sum(sizes),
@@ -909,3 +829,40 @@ def _distributed_gradients(layer, rank, device, width):
                 errors.tolist(),
                 flush=True,
             )
+
+
+def test_variable_ep_plans():
+    """Cross-check every directed edge, segmented offset and saved gradient extent."""
+    from deliverance.backend.execution import training_plan
+    from deliverance.backend.planner import host_plan
+    from deliverance.backend.runtime import group_tuning, state_words
+    from deliverance.calibration import candidates
+
+    rng = np.random.default_rng(231)
+    for ep in (2, 3, 4, 8, 9, 16, 32):
+        counts = rng.integers(0, 145, size=(ep, ep, 5))
+        counts[:, 1, 2] = 0
+        demand = counts.sum(2)
+        assert all(t[3] < ep and (ep - 1) * t[4] < 32 for t in candidates(ep))
+        for m in (32, 64):
+            cfg = group_tuning((m, 3, 4, 4, 4), ep)
+            seg = cfg[-1]
+            num = 1 + (ep - 1) * seg
+            plans = []
+            for rank in range(ep):
+                order, plan, peak = host_plan(demand, counts, rank, 5, cfg, tiled=True)
+                np.testing.assert_array_equal(order, schedule(demand))
+                extended, received = training_plan(plan, 5, seg, ep)
+                assert received == demand[:, rank].sum()
+                assert extended.numel() == plan.numel() + (num + 1) * 5
+                rounds = plan[:8 * num].numpy().reshape(num, 8)
+                assert rounds[:, 6].sum() == demand[rank].sum()
+                assert rounds[:, 7].sum() == received
+                plans.append(rounds)
+                assert state_words(peak, m, 5, ep) == (
+                    4 + 16 * (ep - 1) + 2 * ((peak + m - 1) // m + ep * 5)
+                )
+            for rank, rounds in enumerate(plans):
+                for k, (dst, src, tx, rx, dest, back, ns, nr) in enumerate(rounds):
+                    assert (rank, dest, tx, ns) == tuple(plans[dst][k, [1, 3, 5, 7]])
+                    assert (rank, back, rx, nr) == tuple(plans[src][k, [0, 2, 4, 6]])

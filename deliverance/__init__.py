@@ -1,4 +1,4 @@
-"""Deliverance EP8 MoE backend. Import the CUDA runtime only on demand."""
+"""Deliverance expert-parallel MoE backend. Import the CUDA runtime only on demand."""
 
 __all__ = ["Deliverance", "configure_kernel", "current_tuning"]
 

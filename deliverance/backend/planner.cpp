@@ -1,10 +1,10 @@
-// CPU planner for one EP8 rank. No device calls or heap allocations.
+// CPU planner for one expert rank. No device calls or heap allocations.
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 
 namespace {
-constexpr int P = 8;
+constexpr int P = DELIVERANCE_EP;
+static_assert(P >= 2 && P <= 32);
 constexpr int64_t inf = int64_t{1} << 50;
 
 // Successive shortest augmenting paths on the remaining bipartite graph.
@@ -64,51 +64,6 @@ bool match(const int64_t *d, bool blocked[P][P], int *permutation) {
   for (int i = 0; i < P; ++i) blocked[i][permutation[i]] = true;
   return true;
 }
-// Exact subset DP over the seven already decomposed matchings. Minimize
-// the sum, over proper prefixes, of the largest absolute deviation from
-// proportional service on any directed cut. No bandwidth constants.
-void balance(const int64_t *d, uint64_t cuts, int *order) {
-  constexpr int R = P - 1, Full = (1 << R) - 1;
-  int64_t cost[Full + 1] = {}, best[Full + 1] = {};
-  int choice[Full] = {};
-  for (; cuts; cuts >>= 8) {
-    unsigned group = cuts & 255;
-    for (int direction = 0; direction < 2; ++direction) {
-      int64_t load[R] = {}, prefix[Full + 1] = {}, total = 0;
-      for (int k = 0; k < R; ++k)
-        for (int i = 0; i < P; ++i) {
-          int j = order[k * P + i];
-          if (((group >> i) & 1) != direction && ((group >> j) & 1) == direction)
-            load[k] += d[i * P + j];
-        }
-      for (auto x : load) total += x;
-      for (int mask = 1; mask < Full; ++mask) {
-        prefix[mask] = prefix[mask & (mask - 1)] + load[__builtin_ctz(mask)];
-        int64_t delta = R * prefix[mask] - __builtin_popcount(mask) * total;
-        cost[mask] = std::max(cost[mask], delta < 0 ? -delta : delta);
-      }
-    }
-  }
-  for (int mask = Full - 1; mask >= 0; --mask) {
-    best[mask] = inf;
-    for (int k = 0; k < R; ++k)
-      if (!(mask & (1 << k))) {
-        int next = mask | (1 << k);
-        int64_t score = best[next] + cost[next];
-        if (score < best[mask]) {
-          best[mask] = score;
-          choice[mask] = k;
-        }
-      }
-  }
-  int copy[R * P];
-  std::copy_n(order, R * P, copy);
-  for (int k = 0, mask = 0; k < R; ++k) {
-    int next = choice[mask];
-    std::copy_n(copy + next * P, P, order + k * P);
-    mask |= 1 << next;
-  }
-}
 
 // Share a deterministic split between both endpoints. Keep every original
 // GEMM row tile intact, including partial tiles at each expert boundary.
@@ -121,8 +76,8 @@ int tile_part(int rows, int tile, int prefix, int total, int part, int parts) {
 }
 }  // namespace
 
-extern "C" int make_ep8_plan(const int64_t *d, const int64_t *counts, int rank, int experts,
-                             int tile, int segments, int tiled, uint64_t cuts,
+extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, int experts,
+                             int tile, int segments, int tiled,
                              int *order, int *buffer) {
   if (rank < 0 || rank >= P || experts < 1 || experts > 65536 || (tile != 32 && tile != 64) ||
       (segments != 1 && segments != 2 && segments != 4))
@@ -159,7 +114,6 @@ extern "C" int make_ep8_plan(const int64_t *d, const int64_t *counts, int rank, 
     largest[pos] = high;
     std::copy_n(perm, P, order + pos * P);
   }
-  if (cuts) balance(d, cuts, order);
   int *info = buffer + (1 + (P - 1) * segments) * 8;
   for (int k = 0; k < P; ++k) {
     int dst = rank, src = rank;

@@ -1,11 +1,11 @@
 #!/bin/bash
 
 ########################################
-# Qwen3 EP8 training, two microbatches per rank
+# Qwen3 EP training, two microbatches per rank
 ########################################
 
-# Matching order: joint (largest first) or joint_cut (topology-aware).
-export DELIVERANCE_POLICY=${DELIVERANCE_POLICY:-joint}
+# Use all visible GPUs by default. Select 2-32 peer ranks dividing the expert count.
+export GPUS=${GPUS:-}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(realpath -m "${OUT:-$ROOT/local/training-$(date +%Y%m%d-%H%M%S)}")
 NAME=qwen3-30b-a3b
@@ -14,13 +14,11 @@ CACHE=${HF_HUB_CACHE:-/depot/shared/.cache/huggingface/hub}
 GSM8K=${GSM8K:-$CACHE/datasets--openai--gsm8k/snapshots/740312add88f781978c0658806c59bc2815b9866/main/train-00000-of-00001.parquet}
 PG19=${PG19:-$CACHE/datasets--emozilla--pg19/snapshots/c021754c8e01c5b1cc83a1f549c1f97fbbb756b8/data/train-00000-of-00023-5263dc4323e881d2.parquet}
 DATASETS=(${DATASETS:-gsm8k pg19})
-METHODS=(calibrate stock megatron_ep_overlap persistent_mw bvn original_mw)
+METHODS=(calibrate stock megatron_ep_overlap persistent_mw deliverance bvn original_mw)
 TRAIN_TRACE=${TRAIN_TRACE:-$ROOT/local/qwen-long-181936}
 ADVENT_CUTLASS="$HOME/.venv/pycu130/lib/python3.12/site-packages/flashinfer/data/cutlass/include"
 CHECK_ARGS=(--replay-only --standalone-training)
-GPUS=8
 SEQ=4096
-BATCH=16
 export STEPS=${STEPS:-32}
 export WARMUP=${WARMUP:-5}
 PY_ENV=${VIRTUAL_ENV:-$CONDA_PREFIX}
@@ -43,16 +41,26 @@ if [[ -z "$PY_ENV" ]] || ! python -I -c 'import os, sys; sys.exit(os.path.realpa
 	exit 1
 fi
 
+if [[ -z "$GPUS" ]];then
+	GPUS=$(python -c 'import torch; print(torch.cuda.device_count())')
+fi
+if [[ ! "$GPUS" =~ ^[1-9][0-9]*$ || $GPUS -lt 2 || $GPUS -gt 32 ]];then
+	echo "Set GPUS to the number of peer-accessible GPUs (2-32)"
+	exit 1
+fi
+BATCH=$((2 * GPUS))
+
 if [[ ! -s "$MODEL/deliverance_model.json" || $STEPS -lt 1 || $WARMUP -lt 1 ]];then
 	echo "Check $MODEL and set positive STEPS and WARMUP"
 	exit 1
 fi
-if [[ -s "$TRAIN_TRACE/layer24-step0-rank0.pt" ]];then
+TRACE_FILES=("$TRAIN_TRACE"/layer24-step0-rank*.pt)
+if [[ -s "$TRAIN_TRACE/layer24-step0-rank0.pt" && ${#TRACE_FILES[@]} -eq $GPUS ]];then
 	CHECK_ARGS=(--trace "$TRAIN_TRACE" --standalone-training)
 fi
 
 ########################################
-# Environment and EP8 replay
+# Environment and EP replay
 ########################################
 
 cd "$ROOT"
@@ -100,13 +108,13 @@ sha256sum deliverance/*.py deliverance/tests/*.py deliverance/scripts/run_*.sh d
 nvidia-smi --query-gpu=index,uuid --format=csv,noheader > "$OUT/gpu-uuid.csv"
 nvidia-smi topo -m > "$OUT/topology.txt"
 
-echo "Validating Deliverance forward and backward megakernels on EP8"
+echo "Validating Deliverance forward and backward megakernels on EP"
 python -m deliverance.exclusive timeout --foreground --kill-after=20s 10m \
-	python -m torch.distributed.run --standalone --nproc-per-node 8 \
+	python -m torch.distributed.run --standalone --nproc-per-node "$GPUS" \
 	--module deliverance.tests "${CHECK_ARGS[@]}" 2>&1 | tee "$OUT/replay.log"
 STATUS=("${PIPESTATUS[@]}")
 if [[ ${STATUS[0]} != 0 || ${STATUS[1]} != 0 ]];then
-	echo "EP8 forward or backward validation failed. See $OUT/replay.log"
+	echo "EP forward or backward validation failed. See $OUT/replay.log"
 	exit 1
 fi
 
@@ -179,7 +187,7 @@ for dataset in "${DATASETS[@]}";do
 		OVERLAP_ARGS=()
 		if [[ "$method" == calibrate ]];then
 			export DELIVERANCE_FULL_FORWARD="$STEP_PROFILE"
-		elif [[ "$method" == persistent_mw ]];then
+		elif [[ "$method" == deliverance || "$method" == persistent_mw ]];then
 			DISPATCHER=deliverance
 			export DELIVERANCE_TUNING="$STEP_PROFILE/tuning.json"
 		elif [[ "$method" == megatron_ep_overlap ]];then

@@ -984,7 +984,7 @@ class TransformerConfig(ModelParallelConfig):
     """The type of token dispatcher to use. The default is 'allgather'.
     Options include 'allgather', 'alltoall', 'flex', 'deliverance' and 'decomposed_alltoall'. 'decomposed_alltoall'
     decomposes the token demand matrix into matchings and pipelines the per-matching P2P
-    dispatch, expert compute and combine. 'deliverance' uses a single cooperative EP8
+    dispatch, expert compute and combine. 'deliverance' uses a single cooperative EP
     megakernel for dispatch, grouped SwiGLU experts and combine on every forward."""
 
     moe_decomposed_coalesce_tokens: Optional[int] = 0
@@ -1631,9 +1631,10 @@ class TransformerConfig(ModelParallelConfig):
             )
 
     def _validate_deliverance(self) -> None:
-        """Check the EP8 megakernel's input contract before allocating the model."""
-        if self.expert_model_parallel_size != 8 or not self.num_moe_experts or self.num_moe_experts % 8:
-            raise ValueError("Deliverance requires EP8 and an equal number of experts per rank")
+        """Check the EP megakernel's input contract before allocating the model."""
+        ep = self.expert_model_parallel_size
+        if not 2 <= ep <= 32 or not self.num_moe_experts or self.num_moe_experts % ep:
+            raise ValueError("Deliverance requires 2-32 peer ranks and an equal number of experts per rank")
         if self.moe_decomposed_coalesce_tokens != 0 or self.moe_decomposed_order != "largest_first":
             raise ValueError("Deliverance uses largest-first MW matching without coalescing")
         if (

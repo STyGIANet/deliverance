@@ -1,14 +1,14 @@
 # Measuring expert-parallel overlap in Megatron
 
-The experiments measure how expert-parallel execution affects the time to process a batch of prompts or complete an optimizer step. Both use the full Qwen3-30B-A3B model on eight GPUs. The model has 48 layers, 128 experts per MoE layer and eight expert assignments per token. Each rank hosts 16 experts. The model width is 2,048 and the expert intermediate width is 768.
+The experiments measure how expert-parallel execution affects the time to process a batch of prompts or complete an optimizer step. Both use the full Qwen3-30B-A3B model on a single node. The model has 48 layers, 128 experts per MoE layer and eight expert assignments per token. For `P` ranks, each rank hosts `128 / P` experts. The model width is 2,048 and the expert intermediate width is 768.
 
 The principal prefill comparison for the effect of overlap is `persistent_mw` against `persistent_mw_serial`. Both use the Deliverance megakernel and maximum-weight decomposition. Comparisons against Megatron and two-batch overlap measure the combined effect of scheduling, transport and expert computation. They cannot identify the contribution of maximum-weight matching alone.
 
 ## Experimental conditions
 
-Use a single node satisfying the [backend requirements](../README.md#installation-and-runtime-requirements). The experiments use EP8, TP1, BF16 grouped expert projections, FP32 router scores and dropless routing. Every method transfers a separate activation for each remote assignment. Local assignments contribute to computation but do not cross a peer link.
+Use a single node satisfying the [backend requirements](../README.md#installation-and-runtime-requirements). The experiments use TP1, BF16 grouped expert projections, FP32 router scores and dropless routing. Every method transfers a separate activation for each remote assignment. Local assignments contribute to computation but do not cross a peer link.
 
-Run the scripts from the repository root, one at a time, with exclusive access to the eight GPUs. Both scripts use the active virtual environment or Conda environment and otherwise load the repository's `.venv`. They install Deliverance from the checkout if the package is missing. The environment must already contain Megatron and its dependencies, pip and Hatchling. Training uses Python 3.12 monitoring to verify the execution schedule.
+Run the scripts from the repository root, one at a time, with exclusive access to the selected GPUs. Both scripts use the active virtual environment or Conda environment and otherwise load the repository's `.venv`. They install Deliverance from the checkout if the package is missing. The environment must already contain Megatron and its dependencies, pip and Hatchling. Training uses Python 3.12 monitoring to verify the execution schedule.
 
 | Input | Location or format |
 |---|---|
@@ -19,6 +19,8 @@ Run the scripts from the repository root, one at a time, with exclusive access t
 | Results | `OUT` selects a new directory. Each script prints the resolved path and rejects an existing directory. |
 
 The [prefill launcher](../scripts/run_inference.sh) and [training launcher](../scripts/run_training.sh) define the default paths. The scripts and benchmark modules are part of the source checkout.
+
+The launchers use one rank per visible GPU. Set `GPUS` to override the process count. The selected group must contain 2-32 mutually peer-accessible GPUs, divide the expert count and have enough memory for the model and workspace. To select a subset of physical devices, set `CUDA_VISIBLE_DEVICES` before launching. The model checkpoint must support the selected parallel layout.
 
 ## Comparison methods
 
@@ -31,7 +33,8 @@ The [prefill launcher](../scripts/run_inference.sh) and [training launcher](../s
 | `original_mw` | Both | Stream-based maximum-weight dispatcher with Transformer Engine experts |
 | `persistent_mw_serial` | Prefill | Deliverance with dispatch, computation and return serialized on each rank |
 | `persistent_mw_fixed` | Prefill | Deliverance with overlap and fixed transfer order |
-| `persistent_mw` | Both | Deliverance with maximum-weight decomposition and the `joint` policy by default |
+| `persistent_mw` | Both | Deliverance with maximum-weight decomposition and fixed compute worker assignments |
+| `deliverance` | Both | Dynamic compute tile assignment with dedicated transfer workers (default) |
 
 The [prefill controls](../controls.py) use the same assignment representation. The `persistent_mw_fixed` comparison measures the combined effect of transfer ordering and worker scheduling. The training comparison also includes differences in backward execution. Deliverance saves forward intermediates and runs its own backward megakernel. The BvN and original maximum-weight controls use Transformer Engine backward.
 
@@ -41,18 +44,18 @@ The [prefill controls](../controls.py) use the same assignment representation. T
 bash deliverance/scripts/run_inference.sh
 ```
 
-The default experiment replays one fixed batch of 16 prompts per workload. Prefix caching is disabled. Each request generates one token so the experiment can compare outputs. Each trial must complete in one model forward.
+The default experiment replays one fixed batch of `2P` prompts per workload. Prefix caching is disabled. Each request generates one token so the experiment can compare outputs. Each trial must complete in one model forward.
 
 | Workloads | Selection rule |
 |---|---|
-| `longbench_qasper`, `mixed_short_long` | First 16 records from the corresponding prepared JSONL files |
-| `longbench_multi_news`, `longbench_gov_report`, `longbench_hotpotqa` | First 16 prepared records when available. Otherwise the first 16 complete LongBench examples with 3,072-7,680 tokens after task formatting. |
+| `longbench_qasper`, `mixed_short_long` | First `SAMPLES` records from the corresponding prepared JSONL files |
+| `longbench_multi_news`, `longbench_gov_report`, `longbench_hotpotqa` | First `SAMPLES` prepared records when available. Otherwise the first `SAMPLES` complete LongBench examples with 3,072-7,680 tokens after task formatting. |
 
 The [input preparation code](../workloads.py) tokenizes complete prompts. Each prompt plus one output token must fit both the model's position limit and the 8,192-position experiment limit. With 16 prompts across eight ranks, the capacity check uses the two longest prompts together. It checks the 16,384-token input budget per rank and a 4 GiB key-value cache per rank with 256-token pages, including one reserved page. The runtime checks actual request lengths again. Each workload records its inputs in `prompts.jsonl` and its capacity bounds in `context.json`.
 
 The two-batch control adapts the [SGLang Qwen3 stage order](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/batch_overlap/operations_strategy.py#L239-L266) to Megatron. It splits the batch before attention, maintains two residual streams and merges them before final normalization. The split favors a prompt boundary within 48-52% of total tokens. If a prompt spans both microbatches, the second part attends to the first through shared cache pages. During the first warmup, the implementation compares first-layer attention with the unsplit computation. A maximum relative L2 error above 0.01 across ranks terminates the run.
 
-Each method loads the same checkpoint in a fresh eight-rank process group. The method remains fixed for five warmup forwards and 32 measured forwards. The launcher rotates method order across workloads and records it in `order.txt`. To restrict the experiment to the prepared batches, use the following command.
+Each method loads the same checkpoint in a fresh process group. The method remains fixed for five warmup forwards and 32 measured forwards. The launcher rotates method order across workloads and records it in `order.txt`. To restrict the experiment to the prepared batches, use the following command.
 
 ```bash
 MODES="longbench_qasper mixed_short_long" SAMPLES=16 PREFILL_WARMUP=5 FULL_REPS=32 bash deliverance/scripts/run_inference.sh
@@ -73,7 +76,7 @@ MODEL=qwen3-235b-a22b bash deliverance/scripts/run_inference.sh
 bash deliverance/scripts/run_training.sh
 ```
 
-The training objective is causal language modeling on packed documents with one end-of-sequence token per document. The default sources are the GSM8K training split and the first PG-19 training shard. GSM8K repeats across epochs as needed. Each rank processes two microbatches of one 4,096-token sequence per optimizer step. Across eight ranks, a step contains 16 sequences or 65,536 tokens.
+The training objective is causal language modeling on packed documents with one end-of-sequence token per document. The default sources are the GSM8K training split and the first PG-19 training shard. GSM8K repeats across epochs as needed. Each rank processes two microbatches of one 4,096-token sequence per optimizer step. A step contains `2P` sequences or `8192P` tokens. At eight ranks this gives 65,536 tokens.
 
 Each method starts in a fresh process from the same checkpoint and seed. The default run uses five warmup steps and 32 measured steps. The following command sets these parameters explicitly.
 
@@ -91,13 +94,17 @@ Run the CPU tests independently from the repository root.
 python -m pytest -q deliverance/tests
 ```
 
-Both launchers run EP8 replay checks before measurement. Training also checks standalone forward values and gradients on ragged and skewed routes. When `TRAIN_TRACE` points to the Qwen3-30B-A3B capture for layers 24 and 40, the launcher includes real-layer gradient checks.
+Both launchers run distributed replay checks before measurement. Training also checks standalone forward values and gradients on ragged and skewed routes. When `TRAIN_TRACE` points to the Qwen3-30B-A3B capture for layers 24 and 40 and the capture matches the process count, the launcher includes real-layer gradient checks.
 
 [Calibration](../calibration.py) uses intermediate and late layers of the workload under study. It compares kernel candidates with a collective reference on fixed routes, selects a grouped GEMM configuration and fixes transfer parameters per layer. The default `joint` policy prioritizes matchings by their largest transfer. The policy remains fixed across all layers during calibration and measurement. Calibration time is excluded. The resulting measurements characterize execution after tuning on the workload itself. The standalone dispatcher uses built-in defaults unless a profile is supplied through `DELIVERANCE_TUNING`.
 
-### Optional matching order comparison
+### Separating compute scheduling and communication overlap
 
-Both launchers accept `DELIVERANCE_POLICY=joint_cut` to reorder the same matchings by cumulative traffic across detected topology cuts. The communication workers and readiness rules remain unchanged. Without verified cuts, both policies use the same order. Check `rank-cuts.json` for the detected cuts and `calibrate/transfer.json` for the policy and transfer settings. Each run calibrates independently. Differences in transfer settings can also affect the timing comparison.
+The default schedule assigns tiles dynamically to compute blocks. Each received segment has separate counters for the two projections. A block can claim a second-projection tile after all first-projection tiles in that segment have been claimed. Execution waits for the corresponding first-projection row to complete. Transfer blocks remain dedicated to communication.
+
+Calibration times the static reference and checks the queue output bitwise against it before token reduction. Both forward schedules share the selected settings and backward kernel. `calibrate/expert_counts.npz` records per-layer counts by source, destination and expert. `calibrate/tile_bounds.tsv` compares source-separated row tile counts with an ideal expert-major layout that combines all sources. The latter ignores readiness and repacking costs. The measured kernels retain the source-separated layout.
+
+The column `latency_saved_pct_vs_joint` uses the static joint median as its reference. In prefill `effects.tsv`, `deliverance_vs_joint` measures the effect of dynamic tile assignment and `deliverance_vs_tbo` compares the default schedule with two-batch overlap. A positive difference indicates lower latency for the candidate.
 
 ## Reading the results
 

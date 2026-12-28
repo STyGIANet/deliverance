@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from deliverance.methods import METHODS, TRAIN_METHODS
+from deliverance.methods import COMPUTE_SCHEDULES, METHODS, TRAIN_METHODS
 
 
 def prefill(root, repeats, model, samples, warmup):
@@ -18,16 +18,16 @@ def prefill(root, repeats, model, samples, warmup):
     warmups = {}
     profile = root / "calibrate"
     policy = json.loads((profile / "transfer.json").read_text())["policy"]
-    if policy not in ("joint", "joint_cut"):
+    if policy != "joint":
         raise ValueError("Unexpected scheduling policy")
-    topology = json.loads((profile / "rank-cuts.json").read_text())
+    placement = json.loads((profile / "placement.json").read_text())
     context = json.loads((root / "context.json").read_text())
     if len(context["lengths"]) != samples or min(warmup, repeats) < 1:
         raise ValueError("Invalid sample count or run length")
     for name in methods:
         run = root / name
-        if json.loads((run / "rank-cuts.json").read_text()) != topology:
-            raise ValueError(f"Rank topology changed for {name}")
+        if json.loads((run / "placement.json").read_text()) != placement:
+            raise ValueError(f"Rank placement changed for {name}")
         for file, expected in (
             ("warmup.csv", range(-warmup, 0)),
             ("trials.csv", range(repeats)),
@@ -96,6 +96,7 @@ def prefill(root, repeats, model, samples, warmup):
                 second_half_ms=f"{np.median(t[repeats // 2 :]):.3f}",
                 p10_ms=f"{lo:.3f}",
                 median_ms=f"{mid:.3f}",
+                latency_saved_pct_vs_joint=f"{100 * (1 - mid / np.median(times['persistent_mw'])):.2f}",
                 p90_ms=f"{hi:.3f}",
                 tokens_per_s=f"{tokens * 1000 / mid:.1f}",
                 dispatch_GiB=f"{send / 2**30:.4f}",
@@ -149,10 +150,15 @@ def prefill(root, repeats, model, samples, warmup):
                 "trials_per_method",
             ]
         )
-        for label, reference in effects.items():
-            delta = np.median(times[reference]) - np.median(times["persistent_mw"])
+        pairs = [(label, ref, "persistent_mw") for label, ref in effects.items()]
+        pairs.extend([
+            ("deliverance_vs_joint", "persistent_mw", "deliverance"),
+            ("deliverance_vs_tbo", "tbo_prefill", "deliverance"),
+        ])
+        for label, reference, candidate in pairs:
+            delta = np.median(times[reference]) - np.median(times[candidate])
             low, high = np.percentile(
-                boot[reference] - boot["persistent_mw"], [2.5, 97.5]
+                boot[reference] - boot[candidate], [2.5, 97.5]
             )
             w.writerow([label, f"{delta:.4f}", f"{low:.4f}", f"{high:.4f}", repeats])
     print(path.with_name("effects.tsv").read_text())
@@ -176,7 +182,7 @@ def training(root, reps, warmup, model, corpus):
     for name in TRAIN_METHODS:
         args = (root / name / "megatron-args.txt").read_text().splitlines()
         expected = (
-            stock_args[:-1] + ["deliverance"] if name == "persistent_mw" else stock_args
+            stock_args[:-1] + ["deliverance"] if name in COMPUTE_SCHEDULES else stock_args
         )
         if args != expected + ([flag] if name == "megatron_ep_overlap" else []):
             raise ValueError(f"Unmatched Megatron arguments for {name}")
@@ -206,7 +212,8 @@ def training(root, reps, warmup, model, corpus):
             or min(times[name]) <= 0
         ):
             raise ValueError(f"Invalid measurements for {name}")
-    if tokens != {16 * 4096}:
+    ep = int(stock_args[stock_args.index("--expert-model-parallel-size") + 1])
+    if tokens != {2 * ep * 4096}:
         raise ValueError("Unmatched token counts")
     ntokens = tokens.pop()
     stock = np.median(times["stock"])
@@ -225,6 +232,7 @@ def training(root, reps, warmup, model, corpus):
                 peak_allocated_gib=f"{peaks[name]:.3f}",
                 p10_ms=f"{low:.3f}",
                 median_ms=f"{mid:.3f}",
+                latency_saved_pct_vs_joint=f"{100 * (1 - mid / np.median(times['persistent_mw'])):.2f}",
                 p90_ms=f"{high:.3f}",
                 tokens_per_s=f"{ntokens * 1e3 / mid:.1f}",
                 mean_loss=f"{loss[name].mean():.6f}",

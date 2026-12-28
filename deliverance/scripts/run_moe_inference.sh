@@ -25,8 +25,8 @@ Required:
 Parallelism:
   --tp N                  Tensor parallel size (default: 1)
   --pp N                  Pipeline parallel size (default: 1)
-  --ep N                  Expert parallel size (default: 8)
-  --gpus N                GPUs / processes on this node (default: 8)
+  --ep N                  Expert parallel size (defaults to GPU count divided by TP and PP)
+  --gpus N                GPUs / processes on this node (defaults to visible GPUs)
 
 Options:
   --dispatcher TYPE       MoE token dispatcher (default: alltoall)
@@ -79,8 +79,8 @@ model_arg=""
 dataset_arg=""
 tp_size=1
 pp_size=1
-ep_size=8
-gpu_count=8
+ep_size=
+gpu_count=${GPUS:-}
 dispatcher=alltoall
 timing_dir=""
 output=""
@@ -204,8 +204,14 @@ done
 [[ -n "$dataset_arg" ]] || die "--dataset is required"
 positive_integer --tp "$tp_size"
 positive_integer --pp "$pp_size"
-positive_integer --ep "$ep_size"
+if [[ -z "$gpu_count" ]];then
+	gpu_count=$(python -c 'import torch; print(torch.cuda.device_count())')
+fi
 positive_integer --gpus "$gpu_count"
+if [[ -z "$ep_size" ]];then
+	ep_size=$((gpu_count / (tp_size * pp_size)))
+fi
+positive_integer --ep "$ep_size"
 [[ "$precision" == bf16 || "$precision" == fp16 ]] || die "--precision must be bf16 or fp16"
 [[ -z "$samples" ]] || positive_integer --samples "$samples"
 positive_integer --max-new-tokens "$max_new_tokens"

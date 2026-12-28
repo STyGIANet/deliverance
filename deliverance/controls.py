@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import METHODS
+from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from deliverance.integration import routed
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -37,14 +37,15 @@ class BvN(Base):
 
 
 def make_bank(layers, methods=METHODS):
-    if not layers or dist.get_world_size() != 8:
-        raise ValueError("Expected routed MoE layers with EP8")
+    ep = dist.get_world_size()
+    if not layers or not 2 <= ep <= 32:
+        raise ValueError("Expected routed MoE layers on one peer group")
     pg = get_default_pg_collection()
     bank = {}
     for name in methods:
         cls = (
             MoEDeliveranceDispatcher
-            if name.startswith("persistent_")
+            if name in MEGAKERNEL_METHODS
             else {"stock": Base, "bvn": BvN, "original_mw": Eager}[name]
         )
         bank[name] = []
@@ -54,14 +55,14 @@ def make_bank(layers, methods=METHODS):
                 c.bf16
                 and c.moe_router_dtype == "fp32"
                 and c.moe_grouped_gemm
-                and c.expert_model_parallel_size == 8
+                and c.expert_model_parallel_size == ep
                 and c.tensor_model_parallel_size == 1
-                and c.num_moe_experts == 8 * m.num_local_experts
+                and c.num_moe_experts == ep * m.num_local_experts
             ):
-                raise ValueError("Expected BF16 grouped EP8, TP1 and FP32 routing")
+                raise ValueError("Expected BF16 grouped EP, TP1 and FP32 routing")
             c.moe_token_dispatcher_type = (
                 "deliverance"
-                if name.startswith("persistent_")
+                if name in MEGAKERNEL_METHODS
                 else "decomposed_alltoall"
             )
             c.moe_decomposed_thresh = 2**62 if name == "stock" else 0
@@ -69,6 +70,7 @@ def make_bank(layers, methods=METHODS):
             c.moe_decomposed_decompose = "greedy_mw"
             c.moe_decomposed_order = "largest_first"
             d = cls(m.num_local_experts, m.local_expert_indices, c, pg)
+            d.compute_schedule = COMPUTE_SCHEDULES.get(name, "static")
             d.persistent_serial = name.endswith("_serial")
             if name == "persistent_mw_fixed":
                 d.persistent_policy = "fixed"

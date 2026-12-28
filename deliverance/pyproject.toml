@@ -4,17 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deliverance"
-version = "0.3.1"
-description = "EP8 maximum-weight MoE all-to-all and grouped SwiGLU megakernel"
+version = "0.4.1"
+description = "Expert-parallel maximum-weight MoE all-to-all and grouped SwiGLU megakernel"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "torch>=2.7"]
 
 [tool.hatch.build]
-only-include = ["__init__.py", "backend", "topology.py", "integration.py"]
+only-include = ["__init__.py", "backend", "integration.py"]
 
 [tool.hatch.build.targets.wheel.sources]
 "" = "deliverance"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["__init__.py", "backend", "topology.py", "integration.py", "README.md", "pyproject.toml"]
+only-include = ["__init__.py", "backend", "integration.py", "README.md", "pyproject.toml"]

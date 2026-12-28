@@ -79,7 +79,7 @@ __device__ __forceinline__ int region(const Args &a, int k, int role) {
 // Keep the queue metadata at a fixed offset for fast addressing. The two
 // tickets follow the segment completion counters. See state_words in Python.
 constexpr int Slots = (P - 1) * 4;
-static_assert(Slots < 32);
+// The launch contract limits active segments to one ballot (31 entries).
 enum Queue { Receive, Return, Send };
 constexpr int Completed = 3 * Slots, ReturnTicket = 4 * Slots, SendTicket = ReturnTicket + 1;
 __device__ __forceinline__ int *queue_base(const Args &a) { return a.state + 2; }
@@ -261,7 +261,7 @@ __device__ void admit(const Args &a, int workers) {
     // Carry the chosen edge's acquire to the mailbox publisher.
     __syncwarp();
     if (t == __ffs(free) - 1) {
-      active = 1 << peer;
+      active = 1u << peer;
       ++issued;
       LocalWord box(queue_base(a)[Return * Slots + t]);
       box.store(issued * Generation + (returning ? Inverse : 0) + choice + 1,

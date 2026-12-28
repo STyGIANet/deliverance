@@ -9,20 +9,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import METHODS, scheduling_policy
+from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, record_placement
 from deliverance.calibration import Calibration
 from deliverance.controls import make_bank
 from megatron.core.transformer.moe.moe_layer import MoELayer
-
-
-def configure_schedule(bank, cuts):
-    policy = scheduling_policy()
-    for name, group in bank.items():
-        if name.startswith("persistent_"):
-            for dispatcher in group:
-                dispatcher.persistent_cuts = cuts
-                if name != "persistent_mw_fixed":
-                    dispatcher.persistent_policy = policy
 
 
 def setup(model, *, method="calibrate"):
@@ -34,17 +24,7 @@ def setup(model, *, method="calibrate"):
     repeats = int(os.getenv("FULL_REPS", "32"))
     if repeats < 1:
         raise ValueError("FULL_REPS must be positive")
-    from deliverance.topology import runtime_cuts
-
-    cuts = runtime_cuts(out)
-    if rank == 0:
-        path = out / "rank-cuts.json"
-        path.write_text(
-            json.dumps(
-                dict(json.loads(path.read_text()), hidden=model.config.hidden_size),
-                indent=2,
-            )
-        )
+    record_placement(out, model.config.hidden_size)
     if method == "calibrate":
         bank = make_bank(layers, ("stock", "persistent_mw"))
     elif method == "tbo_prefill":
@@ -63,7 +43,6 @@ def setup(model, *, method="calibrate"):
     else:
         raise ValueError(f"Unknown prefill method {method}")
     methods = tuple(bank)
-    configure_schedule(bank, cuts)
     if rank == 0:
         print("Routed layers", len(layers), "methods", methods, flush=True)
     return layers, methods, repeats, out, rank, bank
@@ -72,10 +51,15 @@ def setup(model, *, method="calibrate"):
 def verify_launches(bank, expected):
     if any(d.completed != expected for d in bank.get("tbo_prefill", ())):
         raise RuntimeError("Missing TBO decoder layer or microbatch")
+    for name, dispatchers in bank.items():
+        if COMPUTE_SCHEDULES.get(name, "static") != "static" and any(
+            getattr(d, "pooled_runs", 0) != expected for d in dispatchers
+        ):
+            raise RuntimeError(f"Missing pooled launches for {name}")
     counts = [
         getattr(d, "persistent_runs", 0)
         for name in bank
-        if name.startswith("persistent_")
+        if name in MEGAKERNEL_METHODS
         for d in bank[name]
     ]
     if any(n != expected for n in counts):
@@ -130,16 +114,10 @@ def prefill(model, tokenizer, config, prompts, sampling):
 
         decoder.forward = partial(prefill_decoder, decoder, bank[method])
     else:
-        if method.startswith("persistent_"):
-            from deliverance.topology import pack_cuts
-
+        if method in MEGAKERNEL_METHODS:
             profile = out.parent / "calibrate"
             transfer = json.loads((profile / "transfer.json").read_text())
-            topology = json.loads((profile / "rank-cuts.json").read_text())
-            if (
-                transfer["policy"] != scheduling_policy()
-                or pack_cuts(topology["cuts"]) != bank[method][0].persistent_cuts
-            ):
+            if transfer["policy"] != "joint":
                 raise RuntimeError("Incompatible calibration profile")
             for d, cfg in zip(bank[method], transfer["selected"], strict=True):
                 d.persistent_tuning = tuple(cfg)

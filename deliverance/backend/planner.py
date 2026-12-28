@@ -1,4 +1,4 @@
-"""EP8 maximum-weight decomposition, topology ordering and buffer offsets."""
+"""EP maximum-weight decomposition, largest-first ordering and buffer offsets."""
 
 import ctypes as ct
 import functools
@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .runtime import P, _valid, current_tuning
+from .runtime import group_tuning, validate_ep, current_tuning
 
 
 @functools.lru_cache(None)
@@ -26,6 +26,7 @@ def make_plan(
     """Address remote input by source and returned rows by original destination."""
     demand = np.asarray(demand, dtype=np.int64)
     counts = np.asarray(counts, dtype=np.int64)
+    P = validate_ep(len(demand))
     order = np.vstack([np.arange(P), *schedule])
     ranks = np.arange(P)
     if (
@@ -39,7 +40,7 @@ def make_plan(
         or np.any(demand < 0)
         or np.any(counts.sum(1) != demand[:, rank])
     ):
-        raise ValueError("Inconsistent EP8 counts or incomplete permutation schedule")
+        raise ValueError("Inconsistent EP counts or incomplete permutation schedule")
     send = demand.cumsum(1) - demand
     recv = demand.cumsum(0) - demand
     dst = order[:, rank]
@@ -94,7 +95,7 @@ def make_plan(
 
 
 @functools.lru_cache(None)
-def _host_planner():
+def _host_planner(ep):
     """Build the CPU planner independently of the GPU architecture and tile variants."""
     import fcntl
 
@@ -105,7 +106,7 @@ def _host_planner():
     ).hexdigest()[:20]
     cache = Path(torch.hub.get_dir()).parent / "deliverance"
     cache.mkdir(exist_ok=True, parents=True)
-    so = cache / f"plan-{key}.so"
+    so = cache / f"plan-ep{ep}-{key}.so"
     with (cache / "plan.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not so.exists():
@@ -115,6 +116,7 @@ def _host_planner():
                     [
                         compiler,
                         "-std=c++17",
+                        f"-DDELIVERANCE_EP={ep}",
                         "-O3",
                         "-fPIC",
                         "-shared",
@@ -125,8 +127,8 @@ def _host_planner():
                     check=True,
                 )
                 target.replace(so)
-    fn = ct.CDLL(str(so)).make_ep8_plan
-    fn.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_uint64] + [ct.c_void_p] * 2
+    fn = ct.CDLL(str(so)).make_ep_plan
+    fn.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_void_p] * 2
     fn.restype = ct.c_int
     return fn
 
@@ -140,9 +142,9 @@ def host_plan(
     pinned=False,
     *,
     tiled=False,
-    cuts=0,
 ):
     """Generate a fresh schedule and launch metadata from this forward's complete counts."""
+    P = validate_ep(len(demand))
     tile, _, _, _, segments = tuning
     demand = np.ascontiguousarray(demand, dtype=np.int64)
     counts = np.ascontiguousarray(counts, dtype=np.int64)
@@ -154,11 +156,11 @@ def host_plan(
         or segments not in (1, 2, 4)
         or tile not in (32, 64)
     ):
-        raise ValueError("Invalid EP8 planning inputs")
+        raise ValueError("Invalid EP planning inputs")
     order = np.empty((P - 1, P), dtype=np.int32)
     words = (1 + (P - 1) * segments) * (8 + 2 * experts)
     plan = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=pinned)
-    peak = _host_planner()(
+    peak = _host_planner(P)(
         demand.ctypes.data,
         counts.ctypes.data,
         int(rank),
@@ -166,25 +168,20 @@ def host_plan(
         tile,
         segments,
         int(tiled),
-        cuts,
         order.ctypes.data,
         plan.data_ptr(),
     )
     if peak < 1:
-        raise ValueError(f"Invalid EP8 routing or plan overflow ({peak})")
+        raise ValueError(f"Invalid EP routing or plan overflow ({peak})")
     return order, plan, peak
 
 
 def _layout(d):
-    policy = getattr(d, "persistent_policy", "fixed")
-    return (
-        policy in ("joint", "joint_cut"),
-        getattr(d, "persistent_cuts", 0) if policy == "joint_cut" else 0,
-    )
+    return getattr(d, "persistent_policy", "fixed") == "joint"
 
 
 def prepare(d):
-    tuning = _valid(getattr(d, "persistent_tuning", current_tuning()))
+    tuning = group_tuning(getattr(d, "persistent_tuning", current_tuning()), len(d.demand))
     layout = _layout(d)
     d.schedule, plan, peak = host_plan(
         d.demand,
@@ -193,7 +190,6 @@ def prepare(d):
         d.num_local_experts,
         tuning,
         pinned=True,
-        tiled=layout[0],
-        cuts=layout[1],
+        tiled=layout,
     )
     d._prepared = (d.demand, tuning, layout, plan, peak)

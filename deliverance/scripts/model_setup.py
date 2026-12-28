@@ -510,7 +510,7 @@ def main(argv=None) -> int:
     p.add_argument("--model", required=True)
     p.add_argument("--tp", type=int, default=1)
     p.add_argument("--pp", type=int, default=1)
-    p.add_argument("--ep", type=int, default=8)
+    p.add_argument("--ep", type=int, help="Expert group size. Defaults to the local data-parallel size.")
     p.add_argument("--ckpt-root", default=os.environ.get(
         "DELIVERANCE_CKPT_ROOT", os.environ.get("DELIVERANCE_MODEL_ROOT", DEFAULT_CKPT_ROOT)))
     p.add_argument("--bridge-venv",
@@ -520,6 +520,14 @@ def main(argv=None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--emit-json", help="write the launch settings here (default: stdout)")
     args = parser.parse_args(argv)
+    if args.ep is None:
+        gpus = os.environ.get("GPUS")
+        if not gpus:
+            import torch
+            gpus = str(torch.cuda.device_count())
+        if not gpus.isdecimal() or min(args.tp, args.pp) < 1 or int(gpus) < args.tp * args.pp:
+            parser.error("Specify --ep when preparing a checkpoint offline")
+        args.ep = int(gpus) // (args.tp * args.pp)
 
     try:
         result = ensure(args.model, args.tp, args.pp, args.ep, args.ckpt_root, args.bridge_venv,

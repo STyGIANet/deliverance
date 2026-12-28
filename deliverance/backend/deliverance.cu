@@ -17,7 +17,8 @@
 
 namespace {
 using BF = __nv_bfloat16;
-constexpr int P = 8, Threads = 128, M = TILE_ROWS, N = 128, K = 32;
+constexpr int P = DELIVERANCE_EP, Threads = 128, M = TILE_ROWS, N = 128, K = 32;
+static_assert(P >= 2 && P <= 32);
 constexpr int MaxComm = 16;
 constexpr int Region = P * MaxComm;
 constexpr int Header = 16 * Region * sizeof(unsigned);
@@ -125,6 +126,8 @@ __global__ void deliverance(Args a) {
   if (a.serial == 1) finish_tile(a.state + 1);
 }
 
+#include "queue.cuh"
+
 }  // namespace
 
 #ifdef DELIVERANCE_TRAINING
@@ -142,7 +145,7 @@ extern "C" int backward_capacity(int *grid) {
 }
 extern "C" int launch_backward(cudaStream_t stream, int grid, void *raw) {
   auto *args = static_cast<Args *>(raw);
-  if (args->serial || !args->dp || grid <= args->lanes * (2 * args->comm + 1))
+  if (args->serial || !args->dp || (P - 1) * args->segments >= 32 || grid <= args->lanes * (2 * args->comm + 1))
     return cudaErrorInvalidConfiguration;
   void *params[] = {args};
   return cudaLaunchCooperativeKernel((void *)deliverance_backward, dim3(grid), dim3(Threads), params, 0, stream);
@@ -170,10 +173,32 @@ extern "C" int launch(cudaStream_t stream, int grid, void *raw) {
   auto *args = static_cast<Args *>(raw);
   if (args->ready < 0 || args->ready > Joint || (args->ready == Joint && args->dispatch_first) ||
       (args->ready && args->serial == 2) || (args->dispatch_first && args->serial) ||
-      args->segments < 1 || args->segments > 4 || args->lanes < 1 || args->lanes >= P ||
+      args->segments < 1 || args->segments > 4 || (P - 1) * args->segments >= 32 || args->lanes < 1 || args->lanes >= P ||
       grid <= args->lanes * (2 * args->comm + 1) || args->comm < 1 || args->comm > MaxComm)
     return cudaErrorInvalidConfiguration;
   void *params[] = {args};
   return cudaLaunchCooperativeKernel((void *)deliverance, dim3(grid), dim3(Threads), params, 0,
                                      stream);
+}
+
+extern "C" int pooled_capacity(int *grid) {
+  int device, sms, resident;
+  cudaError_t err;
+  if ((err = cudaGetDevice(&device)) != cudaSuccess) return err;
+  if ((err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device)) != cudaSuccess)
+    return err;
+  if ((err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+           &resident, pooled_forward, Threads, 0)) != cudaSuccess) return err;
+  *grid = sms * resident;
+  return resident ? cudaSuccess : cudaErrorLaunchOutOfResources;
+}
+
+extern "C" int launch_pooled(cudaStream_t stream, int grid, void *raw) {
+  auto *a = static_cast<Args *>(raw);
+  if (a->ready != Joint || a->serial || a->dispatch_first ||
+      a->segments < 1 || a->segments > 4 || (P - 1) * a->segments >= 32 || a->lanes < 1 || a->lanes >= P ||
+      a->comm < 1 || a->comm > MaxComm || grid <= a->comm * a->lanes + 1)
+    return cudaErrorInvalidConfiguration;
+  void *params[] = {raw};
+  return cudaLaunchCooperativeKernel((void *)pooled_forward, dim3(grid), dim3(Threads), params, 0, stream);
 }

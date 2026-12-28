@@ -5,12 +5,12 @@ import numpy as np
 import torch
 
 from .runtime import (
-    P,
     POLICIES,
     _Args,
     _TrainArgs,
     training_library,
-    _valid,
+    pooled_grid,
+    group_tuning,
     current_tuning,
     workspace,
     state_words,
@@ -44,8 +44,10 @@ def bind_weights(d, a, x, weights, n, h, f):
         d._table_stream = a.stream
 
 
-def reset_state(a, x, tuning, n):
-    words = state_words(a.cap, tuning[0], n)
+def reset_state(a, x, tuning, n, pooled=False):
+    words = state_words(a.cap, tuning[0], n, a.ep)
+    if pooled:
+        words += 2 * (1 + (a.ep - 1) * tuning[4])
     if a.state is None or words > a.state.numel():
         # Workspace may serve another layer with more local experts.
         with torch.inference_mode(False):
@@ -58,9 +60,9 @@ def reset_state(a, x, tuning, n):
         a.state[:words].zero_()
 
 
-def training_plan(plan, n, segments):
+def training_plan(plan, n, segments, ep):
     """Append private expert-major row bases and cumulative expert counts."""
-    rounds = 1 + 7 * segments
+    rounds = 1 + (ep - 1) * segments
     ends = plan.numpy()[rounds * 8 :].reshape(rounds, 2, n)[:, 0]
     counts = np.diff(ends, axis=1, prepend=np.int32(0))
     totals = counts.sum(0).cumsum()
@@ -99,7 +101,8 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
         raise ValueError(
             "Expected BF16 contiguous [rows,H], FP32 probabilities, H%128=0, F%64=0"
         )
-    tuning = _valid(getattr(d, "persistent_tuning", current_tuning()))
+    P = len(d.demand)
+    tuning = group_tuning(getattr(d, "persistent_tuning", current_tuning()), P)
     prepared = getattr(d, "_prepared", None)
     if prepared is not None:
         if (
@@ -107,7 +110,7 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
             or prepared[1] != tuning
             or prepared[2] != _layout(d)
         ):
-            raise RuntimeError("Stale EP8 routing plan")
+            raise RuntimeError("Stale EP routing plan")
         plan, peak = prepared[3:]
     else:
         # Explicit schedules supplied by tests or a custom ordering function.
@@ -130,6 +133,8 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
     if ((peak + 31) // 32 + n) * max(h // 128, f // 64) >= 2**31:
         raise OverflowError("GEMM tile count overflow")
     a = workspace(d.ep_group, h, f, peak)
+    if a.ep != P or a.rank != d.ep_rank:
+        raise ValueError("Routing plan does not match the EP group")
     if tuning[:2] != current_tuning()[:2]:
         raise ValueError(
             "Per-layer transfer tuning must use the active GEMM specialization"
@@ -148,7 +153,7 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
     if training:
         # Independent storage for every outstanding microbatch, including its plan.
         lib, grid, _ = training_library(a, tuning)
-        plan, count = training_plan(plan, n, segments)
+        plan, count = training_plan(plan, n, segments, P)
         table = plan.to(x.device, non_blocking=True)
         saved_x = x.new_empty((count, h))
         activation = x.new_empty((count, f))
@@ -167,7 +172,10 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
             a.plan_buffers[size] = table
         table.copy_(plan, non_blocking=True)
     out = torch.empty_like(x) if compute_only else a.output[: len(x)]
-    reset_state(a, x, tuning, n)
+    mode = "static" if compute_only else getattr(d, "compute_schedule", "static")
+    if mode not in ("static", "queue"):
+        raise ValueError(f"Unknown compute schedule {mode}")
+    reset_state(a, x, tuning, n, pooled=mode != "static")
     serial = 2 if compute_only else int(getattr(d, "persistent_serial", False))
     policy = "fixed" if compute_only else getattr(d, "persistent_policy", "fixed")
     if policy not in POLICIES:
@@ -198,13 +206,22 @@ def execute(d, x, p, weights, *, compute_only=False, borrow_output=False, ctx=No
         serial,
         lanes,
         segments,
-        2 if policy in ("joint", "joint_cut") else int(policy.startswith("ready")),
+        2 if policy == "joint" else int(policy.startswith("ready")),
         int(not serial and policy.endswith("dispatch_first")),
     )
     if training:
         args.saved_x, args.jac = saved_x.data_ptr(), jac.data_ptr()
         ctx.ready, ctx.dispatch_first = args.ready, args.dispatch_first
-    check(lib.launch(a.stream.cuda_stream, grid, ct.byref(args)))
+    if mode == "static":
+        check(lib.launch(a.stream.cuda_stream, grid, ct.byref(args)))
+    else:
+        if serial or policy != "joint":
+            raise ValueError("Pooled execution requires joint overlap")
+        if ((peak + 31) // 32 + n) * max(h // 128, f // 64) + 65536 >= 2**31:
+            raise OverflowError("Tile cursor requires room for concurrent claims")
+        grid = pooled_grid(lib, x.device)
+        check(lib.launch_pooled(a.stream.cuda_stream, grid, ct.byref(args)))
+        d.pooled_runs = getattr(d, "pooled_runs", 0) + 1
     if not compute_only:
         d.persistent_runs = getattr(d, "persistent_runs", 0) + 1
     # Keep peer stores and the consumer in distinct stream-ordered operations.

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-def check_context(lengths, flags, *, limit, budget, kv_gib):
+def check_context(lengths, flags, *, limit, budget, kv_gib, ep):
     """Worst rank under the coordinator's balanced request counts. Include output and dummy KV page."""
 
     def arg(name):
@@ -17,7 +17,7 @@ def check_context(lengths, flags, *, limit, budget, kv_gib):
         raise ValueError(
             f"Prompt lengths plus one output token must fit {limit} positions"
         )
-    longest = sorted(lengths, reverse=True)[: (len(lengths) + 7) // 8]
+    longest = sorted(lengths, reverse=True)[: (len(lengths) + ep - 1) // ep]
     if sum(longest) > budget:
         raise ValueError(
             f"Up to {sum(longest)} tokens per rank exceeds {budget}. Reduce SAMPLES"
@@ -73,6 +73,7 @@ def prefill(tokenizer, name, source, output, flags):
     report = check_context(
         lengths,
         flags,
+        ep=int(os.environ["GPUS"]),
         limit=int(os.environ["MAX_CONTEXT"]),
         budget=int(os.environ["RANK_TOKENS"]),
         kv_gib=int(os.environ["KV_GIB"]),
@@ -91,7 +92,7 @@ def train(tokenizer, name, source, output):
     from megatron.core.datasets.indexed_dataset import IndexedDatasetBuilder
 
     writer = IndexedDatasetBuilder(str(output) + ".bin", dtype=np.int32)
-    required = (int(os.environ["WARMUP"]) + int(os.environ["STEPS"])) * 65536 + 1
+    required = (int(os.environ["WARMUP"]) + int(os.environ["STEPS"])) * (2 * int(os.environ["GPUS"]) * 4096) + 1
     total = docs = 0
     columns = {"gsm8k": ["question", "answer"], "pg19": ["text"]}[name]
     for batch in pq.ParquetFile(source).iter_batches(batch_size=16, columns=columns):

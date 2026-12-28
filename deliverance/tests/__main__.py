@@ -1,4 +1,4 @@
-"""Replay captured Qwen3-30B-A3B expert inputs with fixed routing on EP 8."""
+"""Replay captured Qwen3-30B-A3B expert inputs with fixed routing on the capture group."""
 
 import argparse
 import io
@@ -11,7 +11,7 @@ import torch.distributed as dist
 
 from deliverance.methods import METHODS
 from deliverance.tests import test_backend
-from deliverance.calibration import CANDIDATES
+from deliverance.calibration import candidates
 from deliverance.controls import make_bank
 from megatron.core import parallel_state as ps
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -37,7 +37,7 @@ def layer():
         bf16=True,
         params_dtype=torch.bfloat16,
         use_cpu_initialization=False,
-        expert_model_parallel_size=8,
+        expert_model_parallel_size=dist.get_world_size(),
         num_moe_experts=128,
         moe_router_topk=8,
         moe_router_load_balancing_type="none",
@@ -64,11 +64,12 @@ def capture(root, number, step):
 
 
 def traffic(mask):
-    local = mask.reshape(-1, 8, 16)
+    ep = dist.get_world_size()
+    local = mask.reshape(-1, ep, mask.shape[-1] // ep)
     row = torch.stack((local.sum((0, 2)), local.any(-1).sum(0)))
-    matrix = row.new_empty((16, 8))
+    matrix = row.new_empty((2 * ep, ep))
     dist.all_gather_into_tensor(matrix, row)
-    return matrix.view(8, 2, 8).cpu().numpy().transpose(1, 0, 2)
+    return matrix.view(ep, 2, ep).cpu().numpy().transpose(1, 0, 2)
 
 
 def compare(values, reference, tolerance, tag):
@@ -89,11 +90,11 @@ def check_replay():
     from deliverance import configure_kernel
 
     # Each generated mainloop must pass the same shape and determinism tests.
-    for m, stages, comm, lanes, segments in CANDIDATES:
+    for m, stages, comm, lanes, segments in candidates(dist.get_world_size()):
         configure_kernel((m, stages, comm, lanes, segments))
         if dist.get_rank() == 0:
             print(
-                f"Checking EP8 replay with tile rows={m}, stages={stages}, stripes={comm}, lanes={lanes}, segments={segments}",
+                f"Checking EP replay with tile rows={m}, stages={stages}, stripes={comm}, lanes={lanes}, segments={segments}",
                 flush=True,
             )
         test_backend.test_persistent_replay()
@@ -148,7 +149,7 @@ def check(args):
         model.eval()
     if dist.get_rank() == 0:
         print(
-            "PASS: EP8 peer layout, bitwise replay, real layers and first-order gradients",
+            "PASS: EP peer layout, bitwise replay, real layers and first-order gradients",
             flush=True,
         )
 
@@ -165,8 +166,8 @@ if __name__ == "__main__":
     dist.init_process_group(
         "nccl", device_id=torch.device("cuda", torch.cuda.current_device())
     )
-    if dist.get_world_size() != 8:
-        raise ValueError("Run with eight ranks")
+    if not 2 <= dist.get_world_size() <= 32:
+        raise ValueError("Run with 2-32 peer ranks")
     if args.standalone_training:
         from deliverance import configure_kernel, current_tuning
 
@@ -176,7 +177,7 @@ if __name__ == "__main__":
             test_backend.test_standalone_training()
         configure_kernel(initial)
         if dist.get_rank() == 0:
-            print("PASS standalone EP8 forward and training gradients", flush=True)
+            print("PASS standalone EP forward and training gradients", flush=True)
     if args.replay_only:
         if args.repeat < 1:
             raise ValueError("Repeat must be positive")
@@ -184,9 +185,9 @@ if __name__ == "__main__":
         for trial in range(args.repeat):
             check_replay()
             if dist.get_rank() == 0:
-                print(f"PASS EP8 replay {trial + 1}/{args.repeat}", flush=True)
+                print(f"PASS EP replay {trial + 1}/{args.repeat}", flush=True)
     else:
-        ps.initialize_model_parallel(expert_model_parallel_size=8)
+        ps.initialize_model_parallel(expert_model_parallel_size=dist.get_world_size())
         _set_random_seed(seed_=14026, data_parallel_random_init=False)
         check_replay()
         check(args)

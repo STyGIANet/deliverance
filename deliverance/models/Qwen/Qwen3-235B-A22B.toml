@@ -1,4 +1,4 @@
-# BF16 Megatron Bridge conversion, EP8 and TP1. Architecture from the Qwen3-235B-A22B config.
+# BF16 Megatron Bridge conversion, TP1 with equal expert shards. Architecture from the Qwen3-235B-A22B config.
 hf_repo = "Qwen/Qwen3-235B-A22B"
 converter = "bridge"
 architecture = "Qwen3MoeForCausalLM"

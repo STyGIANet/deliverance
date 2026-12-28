@@ -3,7 +3,7 @@ cd ~/deliverance
 export DELIVERANCE_CKPT_ROOT=/depot/shared/megatron-checkpoints
 export DELIVERANCE_DATASET_ROOT=/depot/shared/datasets/moe-inference-datasets
 
-# TP=1, PP=1, EP=8; downloads and converts the checkpoint on first use.
+# The launcher derives expert parallelism from the visible devices.
 bash deliverance/scripts/run_moe_inference.sh \
   --model mistralai/Mixtral-8x7B-v0.1 \
   --dataset gsm8k \

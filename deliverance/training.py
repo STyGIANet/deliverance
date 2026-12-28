@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import TRAIN_METHODS, scheduling_policy
+from deliverance.methods import COMPUTE_SCHEDULES, TRAIN_METHODS, record_placement
 from megatron.core.pipeline_parallel import schedules
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -45,12 +45,12 @@ def configure(model, config):
         raise ValueError("Incorrect Megatron EP overlap or recomputation settings")
     if (
         args.micro_batch_size != 1
-        or args.global_batch_size != 16
+        or args.global_batch_size != 2 * dist.get_world_size()
         or args.seq_length != 4096
         or args.seq_length > args.max_position_embeddings
-        or dist.get_world_size() != 8
+        or dist.get_world_size() != config.expert_model_parallel_size
     ):
-        raise ValueError("Expected two global microbatches of eight sequences")
+        raise ValueError("Expected two microbatches of one sequence per rank")
     tokens = args.global_batch_size * args.seq_length
     root = model[0] if isinstance(model, (tuple, list)) else model
     layers = [m for m in root.modules() if isinstance(m, MoELayer)]
@@ -58,7 +58,7 @@ def configure(model, config):
         raise ValueError("Expected grouped GEMM at every routed layer")
     expected = (
         MoEDeliveranceDispatcher
-        if method == "persistent_mw"
+        if method in COMPUTE_SCHEDULES
         else MoEAlltoAllTokenDispatcher
     )
     if any(type(m.token_dispatcher) is not expected for m in layers):
@@ -69,24 +69,18 @@ def configure(model, config):
     # Only the legacy controls need a dispatcher swap.
     from deliverance.controls import make_bank
 
-    if method == "persistent_mw":
+    if method in COMPUTE_SCHEDULES:
         bank = [layer.token_dispatcher for layer in layers]
-        from deliverance.topology import pack_cuts, runtime_cuts
-
         profile = Path(os.environ["STEP_PROFILE"])
-        cuts = runtime_cuts(out)
-        if cuts != pack_cuts(
-            json.loads((profile / "rank-cuts.json").read_text())["cuts"]
-        ):
-            raise RuntimeError("Calibration and training rank cuts differ")
+        placement = record_placement(out, config.hidden_size)
+        if placement != json.loads((profile / "placement.json").read_text()):
+            raise RuntimeError("Calibration and training GPU placement or model width differ")
         transfer = json.loads((profile / "transfer.json").read_text())
-        policy = scheduling_policy()
-        if transfer.get("policy") != policy:
-            raise RuntimeError(f"Expected a {policy} transfer profile")
+        if transfer.get("policy") != "joint":
+            raise RuntimeError("Expected a joint transfer profile")
         for d, c in zip(bank, transfer["selected"], strict=True):
             d.persistent_tuning = tuple(c)
-            d.persistent_policy = policy
-            d.persistent_cuts = cuts
+            d.compute_schedule = COMPUTE_SCHEDULES[method]
     else:
         bank = make_bank(layers, (method,))[method]
     for layer, dispatcher in zip(layers, bank, strict=True):
@@ -124,9 +118,11 @@ def on_return(code, offset, result):
             f"Invalid step, overlap calls={calls}, skipped={result[1]}, exit={result[3]}"
         )
     step += 1
-    if method == "persistent_mw" and any(
+    if method in COMPUTE_SCHEDULES and any(
         getattr(m.token_dispatcher, "persistent_runs", 0) != 2 * step
         or getattr(m.token_dispatcher, "deliverance_backwards", 0) != 2 * step
+        or (COMPUTE_SCHEDULES[method] != "static"
+            and getattr(m.token_dispatcher, "pooled_runs", 0) != 2 * step)
         for m in layers
     ):
         raise RuntimeError(

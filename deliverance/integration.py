@@ -4,7 +4,6 @@ import torch
 import torch.distributed as dist
 
 from .backend.execution import execute
-from .backend.runtime import P
 
 
 def expert_weights(experts, n):
@@ -80,14 +79,14 @@ def routed(d, x, p, experts, *, borrow_output=False):
         or c.moe_latent_size
         or c.moe_router_padding_for_quantization
         or c.moe_expert_capacity_factor is not None
-        or d.ep_size != P
+        or d.ep_size != dist.get_world_size(d.ep_group)
         or d.tp_size != 1
         or c.moe_decomposed_coalesce_tokens != 0
         or not c.bf16
         or c.moe_router_dtype != "fp32"
     ):
         raise ValueError(
-            "Deliverance forward needs EP8/TP1 unpadded BF16 grouped bias-free SwiGLU with FP32 routing"
+            "Deliverance forward needs EP/TP1 unpadded BF16 grouped bias-free SwiGLU with FP32 routing"
         )
     weights = expert_weights(experts, d.num_local_experts)
     if torch.is_grad_enabled():

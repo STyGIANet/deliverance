@@ -1,11 +1,11 @@
-"""One cooperative EP8 backward launch for the saved training-forward plan."""
+"""One cooperative EP backward launch for the saved training-forward plan."""
 
 import ctypes as ct
 
 import torch
 
 from .execution import bind_weights, execute, reset_state
-from .runtime import HEADER, _TrainArgs, check, training_library, workspace
+from .runtime import _TrainArgs, check, training_library, workspace
 
 
 def _parameter_gradients(weights, first, second, n):
@@ -102,7 +102,7 @@ class RoutedSwiGLU(torch.autograd.Function):
         # Peer stores complete at kernel exit. Copy only requested gradients out
         # of the symmetric arena before it is reused by another layer.
         dx = a.output[: len(grad)].clone() if ctx.needs_input_grad[1] else None
-        scores = a.buf[HEADER + a.cap * 4 * h :].view(torch.float32)
+        scores = a.buf[a.header + a.cap * 4 * h :].view(torch.float32)
         probs = (
             scores[: len(grad)].view(ctx.p_shape).clone()
             if ctx.needs_input_grad[2]
