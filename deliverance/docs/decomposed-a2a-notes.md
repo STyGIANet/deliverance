@@ -4,6 +4,36 @@ Working notes for `MoEDecomposedAlltoAllDispatcher`
 (`megatron/core/transformer/moe/token_dispatcher.py`). Reference: [ref.pdf](ref.pdf).
 Implementation plan: [decomposed-a2a-plan.md](decomposed-a2a-plan.md).
 
+## Direction change (2026-12-28)
+
+The stream-based dispatcher described in these notes is no longer the main line of the
+project. Experiments showed that its many kernel launches (one NCCL group per matching for
+dispatch and combine, one expert call per chunk, plus the host-side synchronisation that
+orders them) sacrificed a lot of performance.
+
+It was re-implemented as **one megakernel per MoE layer** with reduced host synchronisation:
+`--moe-token-dispatcher-type deliverance`. The GPUs manage the dependency invariants
+themselves (peer flags and tile counters inside the kernel) instead of the host issuing and
+ordering many launches. The core idea is unchanged: decompose the demand matrix `D` into
+matchings and overlap communication with computation. It becomes more effective because the
+launch penalty is no longer paid.
+
+- Design and interface: [deliverance/README.md](../README.md)
+- Experiments, comparison methods and how to read the results: [persistent.md](persistent.md)
+- Kernel, transport and planner sources: `<MEGATRON_ROOT>/deliverance/backend/`
+
+Usage (from `<MEGATRON_ROOT>`, Qwen3-30B-A3B, all visible GPUs):
+
+```bash
+source .venv/bin/activate
+python -m pytest -q deliverance/tests             # CPU tests
+bash deliverance/scripts/run_inference.sh         # full prefill comparison
+MODES="longbench_qasper" bash deliverance/scripts/run_inference.sh   # one workload
+```
+
+The rest of this file is kept as the record of the stream-based design (`decomposed_alltoall`),
+which the megakernel harness still runs as the `original_mw` control.
+
 > [!IMPORTANT]
 > **More than one local expert per rank (`num_local_experts > 1`) is supported, and it costs
 > compute.** Mixtral at EP=8 has 1 expert/rank and hides all of this. DeepSeek, Qwen3, or Mixtral
