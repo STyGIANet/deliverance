@@ -12,7 +12,9 @@ from deliverance.backend.unique import (
     INDEX,
     MEMBER,
     WEIGHT,
+    NativePack,
     execute_unique,
+    native_plan,
     pack_unique,
     reduce_tokens,
     route_unique,
@@ -150,6 +152,54 @@ def test_plan_offsets(segments):
             assert work[dst][k, 1] == work[r][k, 2] and work[dst][k, 4] == work[r][k, 3]
 
 
+def big_routes(name, tokens, rank, ep=8, n=16):
+    """Mixes routes that cross, fill and leave empty the 128-token chunks."""
+    m = gpu_routes(name, tokens, ep, n, rank)
+    if name == "hot":
+        m[130:420] = False  # Whole chunks without a token.
+    return m
+
+
+@pytest.mark.parametrize("segments", (1, 2, 4))
+def test_native_plan(segments):
+    """The C++ plan equals the numpy plan built on the default planner's matchings."""
+    from deliverance.backend.planner import host_plan
+
+    for name in ("random", "hot", "one_gpu", "uneven", "empty_rank"):
+        maps = [big_routes(name, 300, r) for r in range(8)]
+        packs = [pack_unique(m, m.float(), 8, r, segments) for r, m in enumerate(maps)]
+        unique = np.stack([p.unique.numpy() for p in packs])
+        counts = np.stack([p.counts.numpy() for p in packs])
+        table = np.concatenate((unique, counts.reshape(8, -1)), 1).astype(np.int32)
+        for rank, tile in ((0, 64), (5, 32)):
+            want_order, _, _ = host_plan(unique, unique[..., None], rank, 1, (64, 4, 4, 4, 1))
+            want, want_peak = unique_plan(unique, counts, rank, want_order, tile)
+            order, plan, peak = native_plan(table, rank, 16, tile, segments)
+            assert np.array_equal(order, want_order) and peak == want_peak
+            assert np.array_equal(plan.numpy(), want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs a GPU")
+@pytest.mark.parametrize("segments", (1, 2, 4))
+def test_native_pack(segments):
+    for name in ("random", "hot", "one_gpu", "uneven", "empty_rank"):
+        for tokens in (1, 127, 128, 129, 1000, 16384, 20000):
+            for rank in (0, 1, 7):
+                m = big_routes(name, tokens, rank).cuda()
+                p = torch.rand(m.shape, device="cuda")
+                want = pack_unique(m, p, 8, rank, segments)
+                pack = NativePack(m, p, 8, rank, segments)
+                rows, work = len(want.tokens), want.lists.size(1)
+                row_token, lists = pack.lists(rows, work)
+                case = (name, tokens, rank)
+                line = torch.cat((want.unique, want.counts.flatten()))
+                assert torch.equal(pack.line.long(), line), case
+                assert torch.equal(row_token.long(), want.tokens), case
+                assert torch.equal(lists[:END], want.lists[:END]), case
+                used = want.lists[END] > 0  # Every row has at least one assignment.
+                assert torch.equal(lists[END][used], want.lists[END][used]), case
+
+
 def gpu_routes(name, tokens, ep, n, rank):
     g = torch.Generator().manual_seed(100 + rank)
     m = torch.zeros(tokens, ep * n, dtype=torch.bool)
@@ -189,7 +239,7 @@ def test_kernel_matches_default():
             layer = Deliverance()
             with torch.inference_mode():
                 route = route_unique(m, p, layer.ep_group)
-                got = reduce_tokens(execute_unique(layer, x, route, (w1, w2)), route, len(m))
+                got = reduce_tokens(execute_unique(layer, x, route, (w1, w2)), route.tokens, len(m))
                 expert_id, token = m.T.nonzero(as_tuple=True)
                 counts = route.counts.sum(2)
                 rows = layer(x[token], p[token, expert_id], w1, w2, counts)
@@ -206,3 +256,37 @@ def test_kernel_matches_default():
                 failures.append((tuning, name, bad.tolist()))
     configure_kernel(initial)
     assert not failures, failures
+
+
+@pytest.mark.skipif("RANK" not in os.environ, reason="Run with torch.distributed.run")
+def test_alltoall_matches_direct_sum():
+    """The stock all-to-all control computes the exact sum. All values fit in FP32."""
+    from types import SimpleNamespace
+
+    from deliverance.unique_alltoall import UniqueAlltoAllDispatcher
+
+    if not dist.is_initialized():
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        dist.init_process_group("nccl")
+    ep, rank, h, n = dist.get_world_size(), dist.get_rank(), 128, 16
+    d = object.__new__(UniqueAlltoAllDispatcher)
+    d.ep_group, d.shared_experts, d.use_nccl_stream = dist.group.WORLD, None, False
+    d.config = SimpleNamespace(moe_router_padding_for_quantization=False)
+    d.ep_size, d.ep_rank = ep, rank
+    g = torch.Generator(device="cuda").manual_seed(rank)
+    for name in ("random", "hot", "one_gpu", "uneven", "empty_rank"):
+        m = gpu_routes(name, 700, ep, n, rank).cuda()
+        p = torch.randint(1, 17, m.shape, device="cuda", generator=g) / 16 * m
+        x = torch.randint(-9, 10, (len(m), 1, h), device="cuda", generator=g).float()
+        with torch.inference_mode():
+            sent = d.dispatch_preprocess(x, m, p)
+            rows, count, weight = d.dispatch_postprocess(*d.token_dispatch(*sent))
+            assert count.device.type == "cpu" and count.sum() == len(rows)
+            e = (rank * n + torch.arange(n)).repeat_interleave(count).cuda()[:, None]
+            y = weight[:, None] * (rows * rows * (e + 1) + rows * (e % 3) + e)
+            got = d.combine_postprocess(d.token_combine(d.combine_preprocess(y)))
+        want = sum(expert(e, x) * (p * m)[:, e, None, None] for e in range(ep * n))
+        good = torch.tensor(int(torch.equal(got, want)), device="cuda")
+        dist.all_reduce(good, op=dist.ReduceOp.MIN)
+        assert good, name
+        assert d.unique.sum() <= d.demand.sum()

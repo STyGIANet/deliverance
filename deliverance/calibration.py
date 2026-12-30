@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from deliverance.controls import make_bank
-from deliverance.methods import MEGAKERNEL_METHODS
+from deliverance.methods import MEGAKERNEL_METHODS, UNIQUE_METHOD
 
 # The search is internal. Each complete model run consumes one frozen winner.
 _CANDIDATES = tuple(
@@ -52,7 +52,7 @@ def timed(call):
 
 
 @torch.no_grad()
-def tune(inputs, layers, bank):
+def tune(inputs, layers, bank, probe="persistent_mw"):
     """Use two real layers from the first batch. Keep routing fixed during each sweep."""
     from deliverance import configure_kernel
 
@@ -73,7 +73,7 @@ def tune(inputs, layers, bank):
             packed, weights = model.preprocess(x, probs, mask)
             if d.use_decomposed:
                 output = d.dispatch_compute_combine(packed, weights, model.experts)
-                if verify:
+                if verify and probe != UNIQUE_METHOD:  # It has no static schedule.
                     # Compare packed BF16 rows before the token reduction.
                     d.compute_schedule = "queue"
                     try:
@@ -93,7 +93,7 @@ def tune(inputs, layers, bank):
             return model.postprocess(output, None)
 
         ref = run(bank["stock"][layer])
-        d = bank["persistent_mw"][layer]
+        d = bank[probe][layer]
         # Repeat in independently shuffled blocks on a common seed across ranks.
         # Changing configuration, compilation and the validation call are untimed.
         rng = np.random.default_rng(14026 + layer)
@@ -167,9 +167,10 @@ def save_tile_bounds(out, dispatchers, tile):
 class Calibration:
     """Select one common transfer configuration per layer before measurement."""
 
-    def __init__(self, layers, bank, out):
+    def __init__(self, layers, bank, out, probe="persistent_mw"):
         self.layers, self.bank, self.out = layers, bank, out
-        self.probes = make_bank(layers, ("persistent_mw",))
+        self.probe = probe
+        self.probes = make_bank(layers, (probe,))
         self.phase = "capture"
         self.step = 0
         self.jobs = [None]
@@ -238,7 +239,7 @@ class Calibration:
         self.events = []
         _, config = self.jobs[self.step]
         for layer, dispatcher in zip(
-            self.layers, self.probes["persistent_mw"], strict=True
+            self.layers, self.probes[self.probe], strict=True
         ):
             dispatcher.persistent_tuning = config
             layer.token_dispatcher = dispatcher
@@ -250,7 +251,7 @@ class Calibration:
             for hook in self.hooks:
                 hook.remove()
             self.tuning = tune(
-                self.inputs, self.layers, self.probes | {"stock": self.bank["stock"]}
+                self.inputs, self.layers, self.probes | {"stock": self.bank["stock"]}, self.probe
             )
             self.inputs.clear()
             if dist.get_rank() == 0:
@@ -287,7 +288,7 @@ class Calibration:
         )
         choices = [self.configs[i] for i in scores.argmin(0).tolist()]
         if dist.get_rank() == 0:
-            save_tile_bounds(self.out, self.probes["persistent_mw"], choices[0][0])
+            save_tile_bounds(self.out, self.probes[self.probe], choices[0][0])
             (self.out / "transfer.json").write_text(
                 json.dumps(
                     dict(

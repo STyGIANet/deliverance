@@ -13,6 +13,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
     MoEDecomposedAlltoAllDispatcher as Base,
 )
 from megatron.core.transformer.moe.token_dispatcher import MoEDeliveranceDispatcher
+from deliverance.unique_alltoall import UniqueAlltoAllDispatcher
 
 
 class Eager(Base):
@@ -46,7 +47,12 @@ def make_bank(layers, methods=METHODS):
         cls = (
             MoEDeliveranceDispatcher
             if name in MEGAKERNEL_METHODS
-            else {"stock": Base, "bvn": BvN, "original_mw": Eager}[name]
+            else {
+                "stock": Base,
+                "stock_unique": UniqueAlltoAllDispatcher,
+                "bvn": BvN,
+                "original_mw": Eager,
+            }[name]
         )
         bank[name] = []
         for m in layers:
@@ -65,7 +71,7 @@ def make_bank(layers, methods=METHODS):
                 if name in MEGAKERNEL_METHODS
                 else "decomposed_alltoall"
             )
-            c.moe_decomposed_thresh = 2**62 if name == "stock" else 0
+            c.moe_decomposed_thresh = 2**62 if name.startswith("stock") else 0
             c.moe_decomposed_coalesce_tokens = 0
             c.moe_decomposed_decompose = "greedy_mw"
             c.moe_decomposed_order = "largest_first"

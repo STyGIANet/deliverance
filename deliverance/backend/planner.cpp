@@ -74,6 +74,25 @@ int tile_part(int rows, int tile, int prefix, int total, int part, int parts) {
   };
   return end(part + 1) - end(part);
 }
+
+// Maximum-weight matchings of d, sorted by their largest edge. Ties keep their order.
+bool matchings(const int64_t *d, bool blocked[P][P], int *order) {
+  int64_t largest[P - 1] = {};
+  for (int r = 0; r < P - 1; ++r) {
+    int perm[P];
+    if (!match(d, blocked, perm)) return false;
+    int64_t high = 0;
+    for (int i = 0; i < P; ++i) high = std::max(high, d[i * P + perm[i]]);
+    int pos = r;
+    for (; pos && largest[pos - 1] < high; --pos) {
+      largest[pos] = largest[pos - 1];
+      std::copy_n(order + (pos - 1) * P, P, order + pos * P);
+    }
+    largest[pos] = high;
+    std::copy_n(perm, P, order + pos * P);
+  }
+  return true;
+}
 }  // namespace
 
 extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, int experts,
@@ -176,4 +195,87 @@ extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, i
     if (prior_tx != d[rank * P + dst] || prior_rx != d[src * P + rank]) return -6;
   }
   return peak;
+}
+
+// Plan for sending each token once per GPU. Every rank passes the same gathered table.
+// Line src holds P row counts, then assignments per (dst, segment, expert). The local pair
+// is one segment. The layout is documented by Round and Work in the kernel sources.
+extern "C" int make_unique_plan(const int *table, int rank, int experts, int tile, int segments,
+                                int *order, int *buffer) {
+  constexpr int MaxSegments = 4;
+  if (rank < 0 || rank >= P || experts < 1 || experts > 65536 || (tile != 32 && tile != 64) ||
+      segments < 1 || segments > MaxSegments)
+    return -1;
+  const int S = segments, line = P + P * S * experts;
+  struct Block {
+    int rows, work, row_send, row_recv, work_send, work_recv;
+  };
+  static thread_local Block block[P][P][MaxSegments];
+  int64_t d[P * P];
+  bool blocked[P][P] = {};
+  auto counts = [&](int src, int dst, int s) {
+    return table + int64_t(src) * line + P + (dst * S + s) * experts;
+  };
+  for (int i = 0; i < P; ++i) {
+    blocked[i][i] = true;
+    for (int j = 0; j < P; ++j) {
+      const int64_t rows = d[i * P + j] = table[int64_t(i) * line + j];
+      if (rows < 0) return -2;
+      const int parts = i == j ? 1 : S;
+      auto start = [&](int s) { return s >= parts ? rows : (rows * s + parts - 1) / parts; };
+      for (int s = 0; s < S; ++s) {
+        int64_t work = 0;
+        const int *c = counts(i, j, s);
+        for (int e = 0; e < experts; ++e) {
+          if (c[e] < 0) return -2;
+          work += c[e];
+        }
+        Block &b = block[i][j][s];
+        b.rows = int(start(s + 1) - start(s));
+        if (work >= (1 << 30) || b.rows > work || !b.rows != !work) return -5;
+        b.work = int(work);
+      }
+    }
+  }
+  // Senders order blocks by (destination, segment), receivers by (source, segment).
+  int64_t peak = 1;
+  for (int i = 0; i < P; ++i) {
+    int64_t row_tx = 0, row_rx = 0, tx = 0, rx = 0;
+    for (int j = 0; j < P; ++j)
+      for (int s = 0; s < S; ++s) {
+        Block &out = block[i][j][s], &in = block[j][i][s];
+        out.row_send = int(row_tx), out.work_send = int(tx);
+        in.row_recv = int(row_rx), in.work_recv = int(rx);
+        row_tx += out.rows, tx += out.work;
+        row_rx += in.rows, rx += in.work;
+        if (tx >= (1 << 30) || rx >= (1 << 30)) return -2;
+      }
+    peak = std::max(peak, std::max(tx, rx));
+  }
+  if (!matchings(d, blocked, order)) return -3;
+  const int rounds = 1 + (P - 1) * S;
+  int *info = buffer + rounds * 8, *work = info + rounds * 2 * experts;
+  for (int k = 0; k < rounds; ++k) {
+    int dst = rank, src = rank, s = 0;
+    if (k) {
+      const int *perm = order + (k - 1) / S * P;
+      s = (k - 1) % S;
+      dst = perm[rank];
+      src = int(std::find(perm, perm + P, rank) - perm);
+    }
+    const Block &out = block[rank][dst][s], &in = block[src][rank][s];
+    const int fields[8] = {dst, src, out.row_send, in.row_recv,
+                           out.row_recv, in.row_send, out.rows, in.rows};
+    std::copy_n(fields, 8, buffer + k * 8);
+    const int assigned[5] = {out.work_send, in.work_recv, out.work_recv, out.work, in.work};
+    std::copy_n(assigned, 5, work + k * 5);
+    const int *c = counts(src, rank, s);
+    int rows = 0, tiles = 0;
+    for (int e = 0; e < experts; ++e) {
+      info[e] = rows += c[e];
+      info[experts + e] = tiles += (c[e] + tile - 1) / tile;
+    }
+    info += 2 * experts;
+  }
+  return int(peak);
 }

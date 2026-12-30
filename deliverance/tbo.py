@@ -105,6 +105,16 @@ class TwoBatchLayer:
         a, b = self.dispatchers
         return a.demand + b.demand
 
+    @property
+    def unique(self):
+        """Transferred rows. None if every expert gets its own row."""
+        a, b = (getattr(d, "unique", None) for d in self.dispatchers)
+        return None if a is None else a + b
+
+    @property
+    def list_bytes(self):
+        return self.dispatchers[0].list_bytes
+
     def __call__(self, states, kwargs):
         layer, comm = self.layer, self.comm
         main = torch.cuda.current_stream()

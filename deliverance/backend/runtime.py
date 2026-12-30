@@ -96,12 +96,56 @@ class _UniqueArgs(_Args):
     _fields_ = [("lists", ct.c_void_p), ("stride", ct.c_int64)]
 
 
+def _compile(src, so, arch, flags):
+    """Build a CUDA library once per cache key."""
+    import fcntl
+
+    nvcc = Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "bin/nvcc"
+    with (so.parent / "deliverance.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if so.exists():
+            return
+        with tempfile.TemporaryDirectory(dir=so.parent) as tmp:
+            target = Path(tmp) / so.name
+            command = [nvcc, "-std=c++17", *flags, "-O3", "-arch=" + arch]
+            command += ["-Xcompiler=-fPIC", "--shared", str(src), "-o", str(target)]
+            subprocess.run(command, check=True)
+            target.replace(so)
+
+
+class _PackArgs(ct.Structure):
+    _fields_ = (
+        [
+            (k, ct.c_void_p)
+            for k in "map probs table bound base start first out row_token lists".split()
+        ]
+        + [("stride", ct.c_int64)]
+        + [(k, ct.c_int) for k in "tokens ep experts segments rank chunks".split()]
+    )
+
+
+@functools.lru_cache(None)
+def pack_library():
+    """Native packing for sending each token once per GPU."""
+    major, minor = torch.cuda.get_device_capability()
+    arch, src = f"sm_{major}{minor}", Path(__file__).with_name("unique_pack.cu")
+    nvcc = Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "bin/nvcc"
+    cache = Path(torch.hub.get_dir()).parent / "deliverance"
+    cache.mkdir(exist_ok=True, parents=True)
+    key = hashlib.sha256(src.read_bytes() + subprocess.check_output([nvcc, "--version"]))
+    so = cache / f"unique-pack-{arch}-{key.hexdigest()[:20]}.so"
+    _compile(src, so, arch, [])
+    lib = ct.CDLL(str(so))
+    for call in (lib.pack_counts, lib.pack_lists):
+        call.argtypes = [ct.c_void_p, ct.POINTER(_PackArgs)]
+    return lib
+
+
 @functools.lru_cache(None)
 def library(arch, rows, stages, ep, training=False, unique=False):
     validate_ep(ep)
     if training and unique:
         raise NotImplementedError("Sending a token once per GPU currently supports inference only")
-    import fcntl
 
     src = Path(__file__).with_name("deliverance.cu")
     nvcc = Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "bin/nvcc"
@@ -131,32 +175,15 @@ def library(arch, rows, stages, ep, training=False, unique=False):
         + subprocess.check_output([nvcc, "--version"])
     ).hexdigest()[:20]
     so = cache / f"deliverance-ep{ep}-{arch}-{rows}-{stages}-{key}.so"
-    with (cache / "deliverance.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not so.exists():
-            with tempfile.TemporaryDirectory(dir=cache) as tmp:
-                target = Path(tmp) / so.name
-                subprocess.run(
-                    [
-                        nvcc,
-                        "-std=c++17",
-                        *(["-DDELIVERANCE_TRAINING"] if training else []),
-                        *(["-DDELIVERANCE_UNIQUE"] if unique else []),
-                        "-I" + str(include),
-                        f"-DDELIVERANCE_EP={ep}",
-                        f"-DTILE_ROWS={rows}",
-                        f"-DPIPE_STAGES={stages}",
-                        "-O3",
-                        "-arch=" + arch,
-                        "-Xcompiler=-fPIC",
-                        "--shared",
-                        str(src),
-                        "-o",
-                        str(target),
-                    ],
-                    check=True,
-                )
-                target.replace(so)
+    flags = [
+        *(["-DDELIVERANCE_TRAINING"] if training else []),
+        *(["-DDELIVERANCE_UNIQUE"] if unique else []),
+        "-I" + str(include),
+        f"-DDELIVERANCE_EP={ep}",
+        f"-DTILE_ROWS={rows}",
+        f"-DPIPE_STAGES={stages}",
+    ]
+    _compile(src, so, arch, flags)
     lib = ct.CDLL(str(so))
     lib.capacity.argtypes = [ct.POINTER(ct.c_int)]
     lib.launch.argtypes = [

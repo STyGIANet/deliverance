@@ -13,7 +13,7 @@ All paths are relative to `<MEGATRON_ROOT>`. Of the ideas below, only idea 1 is 
 
 | # | Idea | Status | Why |
 |---|---|---|---|
-| 1 | [Send a token once per GPU](#1-send-a-token-once-per-gpu) | **First**, forward pass works | 12-25% less full prefill time, 32-34% less kernel time |
+| 1 | [Send a token once per GPU](#1-send-a-token-once-per-gpu) | **First**, forward pass works | 25-29% less full prefill time, 32-34% less kernel time |
 | 2 | [Max-weight vs round-robin](#2-max-weight-vs-round-robin-evaluation) inside the megakernel | **Second** | Evaluation: no current control isolates the effect of the decomposition |
 | 3 | [Weighted admission](#3-weighted-admission-dispatch-vs-combine) and segment timestamps | Later | A few percent at best in simulation |
 | 4 | [Finer combine granularity](#4-finer-combine-granularity) | Maybe later | More than 4 segments gains 0-4% in simulation |
@@ -134,24 +134,52 @@ per workload). We use `U` because the offsets need it anyway.
 of the traffic. A bitmap would be smaller, but each GEMM tile needs "which rows does this expert
 read", which the sorted list gives directly.
 
-**Results** (2026-12-29, Qwen3-30B-A3B, 8 GPUs). Full prefill is the median of 16 forwards on the
-slowest rank. Kernel time is the sum over 12 layers with real routing and random expert weights.
+**Results** (2026-12-29, Qwen3-30B-A3B, 8 GPUs). Full prefill in ms, median of 16 forwards on the
+slowest rank. "Once" sends each token once per GPU. Remote rows drop by 33-34%.
 
-| Workload | Remote rows | Kernel time | Full prefill, today (ms) | Once per GPU (ms) | Change |
-|---|---|---|---|---|---|
-| gov_report | -34% | -32% | 1504 | 1136 | **-24.5%** |
-| hotpotqa | -33% | -33% | 1367 | 1038 | **-24.1%** |
-| multi_news | -33% | -33% | 1286 | 992 | **-22.8%** |
-| qasper | -33% | -34% | 603 | 479 | **-20.7%** |
-| mixed | -33% | -32% | 437 | 383 | **-12.5%** |
+| Workload | Stock | Stock, once | TBO | TBO, once | Deliverance | Deliverance, once |
+|---|---|---|---|---|---|---|
+| gov_report | 2135 | 1490 | 1793 | 1130 | 1505 | **1081** |
+| hotpotqa | 1858 | 1329 | 1597 | 1027 | 1368 | **984** |
+| multi_news | 1865 | 1306 | 1572 | 1009 | 1284 | **940** |
+| qasper | 829 | 584 | 735 | 548 | 604 | **426** |
+| mixed | 650 | 446 | 611 | 510 | 437 | **327** |
 
-- Both versions used the transfer settings calibrated for today's kernel. The new one was not tuned.
-- Data: `local/unique-20261229`. The `dispatch_bytes` and `return_bytes` columns there still count
-  one row per expert, so they overstate the traffic of the new version.
-- **Known cost:** preparing a layer takes about 0.9 ms longer than today, mostly because PyTorch
-  issues about 50 small operations. That is about 40 ms per prefill, which is why `mixed` gains less.
+Time saved by Deliverance over each baseline, when both send the same way:
 
-**Where it lives:** [unique.py](../backend/unique.py) (packing, count exchange, plan, launch) and
+| Workload | vs stock, per expert | vs stock, once | vs TBO, per expert | vs TBO, once |
+|---|---|---|---|---|
+| gov_report | 30% | 27% | 16% | **4%** |
+| hotpotqa | 26% | 26% | 14% | **4%** |
+| multi_news | 31% | 28% | 18% | **7%** |
+| qasper | 27% | 27% | 18% | 22% |
+| mixed | 33% | 27% | 29% | 36% |
+
+- **The lead over TBO nearly disappears on the three longest workloads.** See below.
+- Retuning the transfer settings for once-per-GPU sending changes full prefill by -0.8% to +0.2%, so
+  the table keeps the original settings. Calibrate with the prefill method `calibrate_unique`.
+- Preparation costs 0.21 ms per layer. It was about 1.1 ms before the native packing and planner.
+- Data: `local/unique-fair-20261229`. In `full2`, the byte columns of `deliverance_unique` still
+  count one row per expert. In `full3` they are correct.
+
+**Where TBO's time goes** (ms per prefill, mean over ranks, everything sent once per GPU)
+
+| | gov_report, TBO | gov_report, Deliverance | qasper, TBO | qasper, Deliverance |
+|---|---|---|---|---|
+| Attention | 259 | 209 | 170 | 67 |
+| Communication hidden under attention | 162 | 0 | 80 | 0 |
+| Communication hidden under experts | 258 | in the kernel | 128 | in the kernel |
+| Communication not hidden | 472 | in the kernel | 182 | in the kernel |
+| Kernel | - | 741 | - | 320 |
+
+- On gov_report, TBO hides 162 ms of communication under attention. Deliverance hides none.
+- Splitting the batch costs TBO extra work: about 70 ms on gov_report and 180 ms on qasper, against
+  stock. On qasper this cancels most of what it hides, which is why Deliverance leads there.
+- The probe slows TBO on qasper by about 8%, and the other runs by about 1%. Treat qasper as rough.
+- Data and scripts: `local/unique-fair-20261229/timeline`.
+
+**Where it lives:** [unique.py](../backend/unique.py) (count exchange, launch),
+[unique_pack.cu](../backend/unique_pack.cu) (packing) and
 [unique.cuh](../backend/unique.cuh) (lists and summing), compiled only with `-DDELIVERANCE_UNIQUE`.
 Set `unique_tokens = True` on the dispatcher, or use the prefill method `deliverance_unique`.
 
@@ -170,7 +198,9 @@ Set `unique_tokens = True` on the dispatcher, or use the prefill method `deliver
   sum instead. In a check with random experts, the new order was slightly closer to it (3.3e-3
   against 3.6e-3 relative error).
 
-**Baselines** need the same change for a fair comparison.
+**Baselines:** the prefill methods `stock_unique` and `tbo_prefill_unique` run the stock phases with the
+same packing ([unique_alltoall.py](../unique_alltoall.py)). An 8-GPU test checks them against the exact
+sum. `bvn` and `original_mw` do not have the change.
 
 ### 2. Max-weight vs round-robin (evaluation)
 
@@ -309,11 +339,13 @@ the limit.
 - [x] Kernel option: indexed row reads, and summing during the return
 - [x] Check outputs against today's kernel
 - [x] Time 12 layers per workload, then full prefill
-- [ ] Cut the 0.9 ms of extra preparation per layer
-- [ ] Calibrate transfer settings for the new version
-- [ ] Report the real traffic, and add the method to the default comparison
+- [x] Cut the extra preparation per layer (1.1 ms to 0.21 ms)
+- [x] Calibrate transfer settings for the new version (no real gain)
+- [x] Report the real traffic
+- [ ] Add the once-per-GPU methods to the default comparison and report
 - [ ] Backward pass
-- [ ] Give the baselines the same change
+- [x] Give stock and TBO the same change
+- [x] Explain why TBO nearly catches up on the longest workloads (it also overlaps attention)
 
 **Second: evaluation**
 
@@ -349,7 +381,7 @@ From `<MEGATRON_ROOT>`. The prefill runs need exclusive access to the GPUs.
 source .venv/bin/activate
 python -m pytest -q deliverance/tests                                 # CPU tests
 python -m torch.distributed.run --nproc-per-node 8 -m pytest -q \
-  deliverance/tests/test_unique.py -k kernel                          # once-per-GPU kernel, 8 GPUs
+  deliverance/tests/test_unique.py -k "kernel or alltoall"            # once-per-GPU kernel and baseline, 8 GPUs
 MODES="longbench_qasper" bash deliverance/scripts/run_inference.sh    # one workload
 bash deliverance/scripts/run_inference.sh                             # all workloads
 ```

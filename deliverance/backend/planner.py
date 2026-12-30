@@ -127,10 +127,10 @@ def _host_planner(ep):
                     check=True,
                 )
                 target.replace(so)
-    fn = ct.CDLL(str(so)).make_ep_plan
-    fn.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_void_p] * 2
-    fn.restype = ct.c_int
-    return fn
+    lib = ct.CDLL(str(so))
+    lib.make_ep_plan.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_void_p] * 2
+    lib.make_unique_plan.argtypes = [ct.c_void_p] + [ct.c_int] * 4 + [ct.c_void_p] * 2
+    return lib
 
 
 def host_plan(
@@ -160,7 +160,7 @@ def host_plan(
     order = np.empty((P - 1, P), dtype=np.int32)
     words = (1 + (P - 1) * segments) * (8 + 2 * experts)
     plan = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=pinned)
-    peak = _host_planner(P)(
+    peak = _host_planner(P).make_ep_plan(
         demand.ctypes.data,
         counts.ctypes.data,
         int(rank),

@@ -15,8 +15,17 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from .planner import host_plan
-from .runtime import _UniqueArgs, check, current_tuning, group_tuning, pooled_grid, workspace
+from .planner import _host_planner
+from .runtime import (
+    _PackArgs,
+    _UniqueArgs,
+    check,
+    current_tuning,
+    group_tuning,
+    pack_library,
+    pooled_grid,
+    workspace,
+)
 
 # Order of the four per-assignment lists. See unique.cuh.
 WEIGHT, INDEX, MEMBER, END = range(4)
@@ -36,7 +45,7 @@ class UniquePack:
 
 @torch.no_grad()
 def pack_unique(routing_map, probs, ep, rank, segments=1):
-    """Pack a [tokens, experts] bool routing map. The local block stays one segment.
+    """Readable reference for NativePack. The local block stays one segment.
 
     A segment's MEMBER list holds its assignments grouped by row. Entry r of its END list
     is where the group of row r ends.
@@ -115,7 +124,7 @@ def _offsets(size):
 
 
 def unique_plan(unique, counts, rank, order, tile):
-    """Kernel plan: rounds, cumulative expert rows and tiles, then assignment offsets."""
+    """Reference for native_plan(). Kernel plan: rounds, cumulative expert rows and tiles, then assignment offsets."""
     P, _, S, E = counts.shape
     counts = np.asarray(counts, dtype=np.int64)
     rows, work = segment_rows(unique, S), counts.sum(3)
@@ -141,39 +150,110 @@ def unique_plan(unique, counts, rank, order, tile):
     return plan.astype(np.int32), peak
 
 
-@torch.no_grad()
-def exchange_counts(pack, group, ep):
-    """Every rank gets U and C on the CPU."""
-    mine = torch.cat((pack.unique, pack.counts.flatten())).int()
-    table = mine.new_empty((ep, len(mine)))
-    dist.all_gather_into_tensor(table, mine[None], group=group)
-    table = table.cpu().numpy()
-    return table[:, :ep], table[:, ep:].reshape(ep, *pack.counts.shape)
+class NativePack:
+    """GPU packing in two steps, because list sizes are known only after counting.
+
+    Gives the same rows, counts and lists as pack_unique(), with a few launches.
+    """
+
+    @torch.no_grad()
+    def __init__(self, routing_map, probs, ep, rank, segments):
+        tokens, experts = routing_map.shape
+        if experts % ep or probs.shape != routing_map.shape or routing_map.dtype != torch.bool:
+            raise ValueError("Expected matching [tokens, experts] bool map and probabilities")
+        n, self.segments = experts // ep, segments
+        # `line` is what ranks exchange: rows per GPU, then assignments per group.
+        self.line = torch.zeros(ep + ep * segments * n, dtype=torch.int32, device="cuda")
+        self.args = None
+        if not tokens:
+            return
+        chunks = (tokens + 127) // 128
+        sizes = (
+            ep * (n + 1) * chunks,
+            ep * (segments + 1) * (n + 1),
+            ep * segments * n,
+            ep * (segments + 1),
+            ep,
+        )
+        scratch = self.line.new_empty(sum(sizes))
+        # The arguments hold raw addresses, so keep every buffer until the lists exist.
+        self.inputs = (routing_map.contiguous(), probs.float().contiguous(), scratch)
+        tables = [v.data_ptr() for v in scratch.split(sizes)]
+        self.args = _PackArgs(
+            self.inputs[0].data_ptr(),
+            self.inputs[1].data_ptr(),
+            *tables,
+            self.line.data_ptr(),
+            None,
+            None,
+            0,
+            *(tokens, ep, n, segments, rank, chunks),
+        )
+        self._run(pack_library().pack_counts)
+
+    def _run(self, call):
+        check(call(torch.cuda.current_stream().cuda_stream, ct.byref(self.args)))
+
+    @torch.no_grad()
+    def lists(self, rows, assignments):
+        """Return row tokens and assignment lists. END slots past the rows are undefined."""
+        row_token = self.line.new_empty(rows)
+        lists = self.line.new_empty((4, assignments))
+        if self.args is not None and rows:
+            self.args.row_token = row_token.data_ptr()
+            self.args.lists = lists.data_ptr()
+            self.args.stride = assignments
+            self._run(pack_library().pack_lists)
+        return row_token, lists
+
+
+def exchange_counts(pack, group):
+    """Every rank gets the raw table, U [P, P] and C [P, P, segments, E] on the CPU."""
+    ep = dist.get_world_size(group)
+    table = pack.line.new_empty((ep, len(pack.line)))
+    dist.all_gather_into_tensor(table, pack.line[None], group=group)
+    table = np.ascontiguousarray(table.cpu().numpy())
+    return table, table[:, :ep], table[:, ep:].reshape(ep, ep, pack.segments, -1)
 
 
 @dataclass
 class UniqueRoute:
     """One layer's routing, ready to launch. Every rank must build it together."""
 
-    pack: UniquePack
-    unique: np.ndarray
-    counts: np.ndarray
+    tokens: torch.Tensor  # See UniquePack.
+    lists: torch.Tensor
+    unique: np.ndarray  # [P, P]
+    counts: np.ndarray  # [P, P, segments, E]
     order: np.ndarray
     plan: torch.Tensor
     peak: int
     tuning: tuple
 
 
+def native_plan(table, rank, experts, tile, segments):
+    """unique_plan() and its matchings in one native call. `table` is [P, line] int32."""
+    P = len(table)
+    order = np.empty((P - 1, P), dtype=np.int32)
+    words = (1 + (P - 1) * segments) * (8 + 2 * experts + 5)
+    plan = torch.empty(words, dtype=torch.int32, pin_memory=torch.cuda.is_available())
+    peak = _host_planner(P).make_unique_plan(
+        table.ctypes.data, rank, experts, tile, segments, order.ctypes.data, plan.data_ptr()
+    )
+    if peak < 1:
+        raise ValueError(f"Invalid EP routing or plan overflow ({peak})")
+    return order, plan, peak
+
+
 def route_unique(routing_map, probs, group, tuning=None):
     ep, rank = dist.get_world_size(group), dist.get_rank(group)
     tuning = group_tuning(current_tuning() if tuning is None else tuning, ep)
-    pack = pack_unique(routing_map, probs, ep, rank, tuning[4])
-    unique, counts = exchange_counts(pack, group, ep)
-    # The matchings come from distinct rows, through the same planner as the default path.
-    order, _, _ = host_plan(unique, unique[..., None], rank, 1, (*tuning[:4], 1))
-    plan, peak = unique_plan(unique, counts, rank, order, tuning[0])
-    plan = torch.from_numpy(plan).pin_memory()
-    return UniqueRoute(pack, unique, counts, order, plan, peak, tuning)
+    tile, segments, experts = tuning[0], tuning[4], routing_map.size(1) // ep
+    pack = NativePack(routing_map, probs, ep, rank, segments)
+    table, unique, counts = exchange_counts(pack, group)
+    # The GPU writes the lists while the CPU plans.
+    tokens, lists = pack.lists(int(unique[rank].sum()), int(counts[rank].sum()))
+    order, plan, peak = native_plan(table, rank, experts, tile, segments)
+    return UniqueRoute(tokens, lists, unique, counts, order, plan, peak, tuning)
 
 
 def execute_unique(d, x, route, weights):
@@ -201,11 +281,11 @@ def execute_unique(d, x, route, weights):
     a.epoch += 1
     if a.epoch >= 2**32:
         raise OverflowError("Peer epochs exhausted")
-    rows = x.index_select(0, route.pack.tokens)
+    rows = x.index_select(0, route.tokens)
     bind_weights(d, a, x, weights, n, h, f)
     table = a.plan_table(route.plan, x.device)
     a.clear_state(n, route.tuning, x.device)
-    lists = route.pack.lists
+    lists = route.lists
     args = _UniqueArgs(
         *(
             v.data_ptr()
@@ -221,7 +301,7 @@ def execute_unique(d, x, route, weights):
     return a.output[: len(rows)]
 
 
-def reduce_tokens(rows, route, tokens):
+def reduce_tokens(rows, row_token, tokens):
     """Sum the at most P returned rows of each token on its home GPU."""
     out = rows.new_zeros((tokens, rows.size(1)))
-    return out.index_add_(0, route.pack.tokens, rows)
+    return out.index_add_(0, row_token, rows)

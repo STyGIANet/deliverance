@@ -1390,6 +1390,7 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
     compute_schedule = "queue"
     # Inference only: send a token once per GPU instead of once per expert.
     unique_tokens = False
+    list_bytes = 16  # Per assignment, when sending a token once per GPU. See unique.cuh.
 
     def dispatch_preprocess(
         self, hidden_states: torch.Tensor, routing_map: torch.Tensor, probs: torch.Tensor
@@ -1407,6 +1408,8 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
         self.route = route_unique(routing_map, probs, self.ep_group, tuning)
         # Assignment counts, as on the default path. The transferred rows are route.unique.
         self.demand = self.route.counts.sum((2, 3), dtype=np.int64)
+        self.unique = self.route.unique
+        self.num_global_tokens_per_expert = self.route.counts.sum(2, dtype=np.int64)
         self.schedule = self.route.order
         self.recv_counts = self.demand[:, self.ep_rank].tolist()
         self.schedule_cpu_us = None
@@ -1419,7 +1422,7 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
             return super().combine_postprocess(hidden_states)
         from deliverance.backend.unique import reduce_tokens
 
-        output = reduce_tokens(hidden_states, self.route, self.routing_map.size(0))
+        output = reduce_tokens(hidden_states, self.route.tokens, self.routing_map.size(0))
         self.route = None
         return output.view(self.hidden_shape)
 

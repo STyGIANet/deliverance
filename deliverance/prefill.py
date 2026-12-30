@@ -14,11 +14,26 @@ from deliverance.methods import (
     MEGAKERNEL_METHODS,
     METHODS,
     UNIQUE_METHOD,
+    UNIQUE_METHODS,
     record_placement,
 )
 from deliverance.calibration import Calibration
 from deliverance.controls import make_bank
 from megatron.core.transformer.moe.moe_layer import MoELayer
+
+
+# Calibration run -> the method it probes. Each has its own output directory.
+CALIBRATIONS = {"calibrate": "persistent_mw", "calibrate_unique": UNIQUE_METHOD}
+TBO_METHODS = ("tbo_prefill", "tbo_prefill_unique")
+
+
+def payload(dispatcher):
+    """(rows sent, extra bytes) between GPUs in one layer, summed over ranks."""
+    remote = lambda m: int(m.sum() - m.trace())
+    assigned, unique = remote(dispatcher.demand), getattr(dispatcher, "unique", None)
+    if unique is None:
+        return assigned, 4 * assigned  # One probability per row.
+    return remote(unique), dispatcher.list_bytes * assigned
 
 
 def setup(model, *, method="calibrate"):
@@ -31,20 +46,21 @@ def setup(model, *, method="calibrate"):
     if repeats < 1:
         raise ValueError("FULL_REPS must be positive")
     record_placement(out, model.config.hidden_size)
-    if method == "calibrate":
-        bank = make_bank(layers, ("stock", "persistent_mw"))
-    elif method == "tbo_prefill":
+    if method in CALIBRATIONS:
+        bank = make_bank(layers, ("stock", CALIBRATIONS[method]))
+    elif method in TBO_METHODS:
         from deliverance.tbo import TwoBatchLayer
 
         comm = torch.cuda.Stream()
-        first, second = (make_bank(layers, ("stock",))["stock"] for _ in range(2))
+        base = method.replace("tbo_prefill", "stock")
+        first, second = (make_bank(layers, (base,))[base] for _ in range(2))
         bank = {
-            "tbo_prefill": [
+            method: [
                 TwoBatchLayer(layer, a, b, comm)
                 for layer, a, b in zip(model.decoder.layers, first, second, strict=True)
             ]
         }
-    elif method in (*METHODS, UNIQUE_METHOD):
+    elif method in (*METHODS, *UNIQUE_METHODS):
         bank = make_bank(layers, (method,))
     else:
         raise ValueError(f"Unknown prefill method {method}")
@@ -55,7 +71,7 @@ def setup(model, *, method="calibrate"):
 
 
 def verify_launches(bank, expected):
-    if any(d.completed != expected for d in bank.get("tbo_prefill", ())):
+    if any(d.completed != expected for name in TBO_METHODS for d in bank.get(name, ())):
         raise RuntimeError("Missing TBO decoder layer or microbatch")
     for name, dispatchers in bank.items():
         queued = name == UNIQUE_METHOD or COMPUTE_SCHEDULES.get(name, "static") != "static"
@@ -113,16 +129,17 @@ def prefill(model, tokenizer, config, prompts, sampling):
     calibration = None
     decoder = core.decoder
     original_forward = decoder.forward
-    if method == "calibrate":
-        calibration = Calibration(layers, bank, out)
-    elif method == "tbo_prefill":
+    if method in CALIBRATIONS:
+        calibration = Calibration(layers, bank, out, CALIBRATIONS[method])
+    elif method in TBO_METHODS:
         from functools import partial
         from deliverance.tbo import prefill_decoder
 
         decoder.forward = partial(prefill_decoder, decoder, bank[method])
     else:
         if method in MEGAKERNEL_METHODS:
-            profile = out.parent / "calibrate"
+            name = "calibrate_unique" if method == UNIQUE_METHOD else "calibrate"
+            profile = out.parent / name
             transfer = json.loads((profile / "transfer.json").read_text())
             if transfer["policy"] != "joint":
                 raise RuntimeError("Incompatible calibration profile")
@@ -139,17 +156,18 @@ def prefill(model, tokenizer, config, prompts, sampling):
         dist.barrier()
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
-        events.append((start, end, []))
+        events.append((start, end, [], []))
         start.record()
 
     def after(module, args, result):
         if calibration is not None:
             calibration.finish()
             return
-        _, end, demands = events[-1]
+        _, end, demands, sent = events[-1]
         end.record()
         if rank == 0:
             demands.extend(d.demand for d in bank[method])
+            sent.extend(payload(d) for d in bank[method])
 
     hooks = [core.register_forward_pre_hook(before), core.register_forward_hook(after)]
     with MegatronLLM(
@@ -181,7 +199,7 @@ def prefill(model, tokenizer, config, prompts, sampling):
                             "Expected a single prefill and one output per request"
                         )
                     trials.append([int(r.generated_tokens[0]) for r in results])
-                    start, end, _ = events[-1]
+                    start, end, *_ = events[-1]
                     phase = (
                         f"warmup {rep + warmup + 1}/{warmup}"
                         if rep < 0
@@ -196,21 +214,21 @@ def prefill(model, tokenizer, config, prompts, sampling):
         hook.remove()
     if calibration is not None:
         return
-    if method == "tbo_prefill":
+    if method in TBO_METHODS:
         decoder.forward = original_forward
     verify_launches(bank, repeats + warmup)
     if len(events) != repeats + warmup:
         raise RuntimeError("Incorrect local prefill count")
     torch.cuda.synchronize()
-    times = torch.tensor([s.elapsed_time(e) for s, e, _ in events], device="cuda")
+    times = torch.tensor([s.elapsed_time(e) for s, e, *_ in events], device="cuda")
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     if rank == 0:
         rows = []
         config = layers[0].config
-        for index, (tokens, (_, _, demands)) in enumerate(
+        for index, (tokens, (_, _, demands, sent)) in enumerate(
             zip(trials, events, strict=True)
         ):
-            remote = sum(int(d.sum() - d.trace()) for d in demands)
+            remote, extra = np.sum(sent, axis=0).tolist()
             rep = index - warmup
             if rep == 0:
                 np.savez(out / "demands.npz", **{method: np.stack(demands)})
@@ -220,7 +238,7 @@ def prefill(model, tokenizer, config, prompts, sampling):
                     method=method,
                     ms=times[index].item(),
                     remote_rows=remote,
-                    dispatch_bytes=remote * (2 * config.hidden_size + 4),
+                    dispatch_bytes=remote * 2 * config.hidden_size + extra,
                     return_bytes=remote * (2 * config.hidden_size),
                     output=tokens,
                     forwards=1,
