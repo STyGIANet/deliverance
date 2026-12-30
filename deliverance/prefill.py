@@ -13,6 +13,7 @@ from deliverance.methods import (
     COMPUTE_SCHEDULES,
     MEGAKERNEL_METHODS,
     METHODS,
+    UNIQUE_KERNELS,
     UNIQUE_METHOD,
     UNIQUE_METHODS,
     record_placement,
@@ -74,7 +75,7 @@ def verify_launches(bank, expected):
     if any(d.completed != expected for name in TBO_METHODS for d in bank.get(name, ())):
         raise RuntimeError("Missing TBO decoder layer or microbatch")
     for name, dispatchers in bank.items():
-        queued = name == UNIQUE_METHOD or COMPUTE_SCHEDULES.get(name, "static") != "static"
+        queued = name in UNIQUE_KERNELS or COMPUTE_SCHEDULES.get(name, "static") != "static"
         if queued and any(
             getattr(d, "pooled_runs", 0) != expected for d in dispatchers
         ):
@@ -138,7 +139,7 @@ def prefill(model, tokenizer, config, prompts, sampling):
         decoder.forward = partial(prefill_decoder, decoder, bank[method])
     else:
         if method in MEGAKERNEL_METHODS:
-            name = "calibrate_unique" if method == UNIQUE_METHOD else "calibrate"
+            name = "calibrate_unique" if method in UNIQUE_KERNELS else "calibrate"
             profile = out.parent / name
             transfer = json.loads((profile / "transfer.json").read_text())
             if transfer["policy"] != "joint":

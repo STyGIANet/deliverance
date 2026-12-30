@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from deliverance.backend.unique import (
+    DECOMPOSITIONS,
     END,
     INDEX,
     MEMBER,
@@ -177,6 +178,14 @@ def test_native_plan(segments):
             order, plan, peak = native_plan(table, rank, 16, tile, segments)
             assert np.array_equal(order, want_order) and peak == want_peak
             assert np.array_equal(plan.numpy(), want)
+            shift = np.stack([(np.arange(8) + k) % 8 for k in range(1, 8)])
+            largest = np.take_along_axis(unique, shift.T, 1).max(0)
+            by_size = shift[np.argsort(-largest, kind="stable")]
+            for kind, want_order in (("round_robin_oblivious", shift), ("round_robin", by_size)):
+                want, _ = unique_plan(unique, counts, rank, want_order, tile)
+                order, plan, _ = native_plan(table, rank, 16, tile, segments, kind)
+                assert np.array_equal(order, want_order)
+                assert np.array_equal(plan.numpy(), want)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs a GPU")
@@ -229,7 +238,7 @@ def test_kernel_matches_default():
     scale = 1 / h**0.5
     w1 = (torch.randn(n, 2 * f, h, device="cuda", generator=g) * scale).bfloat16()
     w2 = (torch.randn(n, h, f, device="cuda", generator=g) * scale).bfloat16()
-    failures = []
+    failures, kinds = [], []
     for tuning in ((64, 4, 4, 4, 4), (64, 3, 8, 2, 2), (32, 4, 16, 1, 1), (32, 3, 3, 7, 4)):
         configure_kernel(tuning)
         for name in ("random", "hot", "one_gpu", "uneven", "empty_rank", "random"):
@@ -238,7 +247,9 @@ def test_kernel_matches_default():
             x = torch.randn(len(m), h, device="cuda", generator=g).bfloat16()
             layer = Deliverance()
             with torch.inference_mode():
-                route = route_unique(m, p, layer.ep_group)
+                kind = DECOMPOSITIONS[len(kinds) % 3]
+                kinds.append(kind)
+                route = route_unique(m, p, layer.ep_group, decomposition=kind)
                 got = reduce_tokens(execute_unique(layer, x, route, (w1, w2)), route.tokens, len(m))
                 expert_id, token = m.T.nonzero(as_tuple=True)
                 counts = route.counts.sum(2)
@@ -259,20 +270,24 @@ def test_kernel_matches_default():
 
 
 @pytest.mark.skipif("RANK" not in os.environ, reason="Run with torch.distributed.run")
-def test_alltoall_matches_direct_sum():
-    """The stock all-to-all control computes the exact sum. All values fit in FP32."""
+@pytest.mark.parametrize("method", ("stock", "bvn"))
+def test_alltoall_matches_direct_sum(method):
+    """The controls outside the kernel compute the exact sum. All values fit in FP32."""
     from types import SimpleNamespace
 
+    from deliverance.controls import UniqueBvN
     from deliverance.unique_alltoall import UniqueAlltoAllDispatcher
 
     if not dist.is_initialized():
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group("nccl")
     ep, rank, h, n = dist.get_world_size(), dist.get_rank(), 128, 16
-    d = object.__new__(UniqueAlltoAllDispatcher)
+    d = object.__new__(UniqueBvN if method == "bvn" else UniqueAlltoAllDispatcher)
     d.ep_group, d.shared_experts, d.use_nccl_stream = dist.group.WORLD, None, False
     d.config = SimpleNamespace(moe_router_padding_for_quantization=False)
     d.ep_size, d.ep_rank = ep, rank
+    d.dispatch_group = d.combine_group = dist.group.WORLD
+    d.ep_global_ranks = list(range(ep))
     g = torch.Generator(device="cuda").manual_seed(rank)
     for name in ("random", "hot", "one_gpu", "uneven", "empty_rank"):
         m = gpu_routes(name, 700, ep, n, rank).cuda()

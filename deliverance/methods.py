@@ -28,6 +28,12 @@ COMPUTE_SCHEDULES = {
 METHODS = ("stock", "bvn", "original_mw", "persistent_mw_serial", "persistent_mw_fixed", *COMPUTE_SCHEDULES)
 # Prefill only, and not part of the default comparison. These send each token once per GPU.
 UNIQUE_METHOD = "deliverance_unique"
-UNIQUE_METHODS = ("stock_unique", "tbo_prefill_unique", UNIQUE_METHOD)
-MEGAKERNEL_METHODS = (*METHODS[3:], UNIQUE_METHOD)
+# The same kernel with matchings that do not come from the demand matrix.
+UNIQUE_KERNELS = {
+    UNIQUE_METHOD: "max_weight",
+    "deliverance_unique_round_robin": "round_robin",
+    "deliverance_unique_round_robin_oblivious": "round_robin_oblivious",
+}
+UNIQUE_METHODS = ("stock_unique", "tbo_prefill_unique", "bvn_unique", *UNIQUE_KERNELS)
+MEGAKERNEL_METHODS = (*METHODS[3:], *UNIQUE_KERNELS)
 TRAIN_METHODS = ("stock", "megatron_ep_overlap", *COMPUTE_SCHEDULES, "bvn", "original_mw")

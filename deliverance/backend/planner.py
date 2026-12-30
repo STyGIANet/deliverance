@@ -129,7 +129,7 @@ def _host_planner(ep):
                 target.replace(so)
     lib = ct.CDLL(str(so))
     lib.make_ep_plan.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_void_p] * 2
-    lib.make_unique_plan.argtypes = [ct.c_void_p] + [ct.c_int] * 4 + [ct.c_void_p] * 2
+    lib.make_unique_plan.argtypes = [ct.c_void_p] + [ct.c_int] * 5 + [ct.c_void_p] * 2
     return lib
 
 

@@ -14,7 +14,7 @@ All paths are relative to `<MEGATRON_ROOT>`. Of the ideas below, only idea 1 is 
 | # | Idea | Status | Why |
 |---|---|---|---|
 | 1 | [Send a token once per GPU](#1-send-a-token-once-per-gpu) | **First**, forward pass works | 25-29% less full prefill time, 32-34% less kernel time |
-| 2 | [Max-weight vs round-robin](#2-max-weight-vs-round-robin-evaluation) inside the megakernel | **Second** | Evaluation: no current control isolates the effect of the decomposition |
+| 2 | [Max-weight vs round-robin](#2-max-weight-vs-round-robin-evaluation) inside the megakernel | **Second**, measured | Max-weight is not clearly better: -2.7% to +1.1% full prefill for round-robin |
 | 3 | [Weighted admission](#3-weighted-admission-dispatch-vs-combine) and segment timestamps | Later | A few percent at best in simulation |
 | 4 | [Finer combine granularity](#4-finer-combine-granularity) | Maybe later | More than 4 segments gains 0-4% in simulation |
 | 5 | [Link-aware decomposition](#5-link-aware-decomposition-research-direction) | Possible research direction | A matching only models GPU ports; real links are shared |
@@ -215,6 +215,27 @@ the matchings change.
 
 The existing `bvn` control does not answer this, because it runs outside the megakernel.
 
+**Results** (2026-12-30). Full prefill in ms, median of 16, everything sent once per GPU. "Round-robin"
+sorts its rounds largest first, like max-weight. "Round-robin, oblivious"
+keeps the plain order and ignores demand (`rotation` in the raw data).
+
+| Workload | Max-weight | Round-robin | Round-robin, oblivious |
+|---|---|---|---|
+| gov_report | 1083 | 1080 (-0.2%) | 1093 (+1.0%) |
+| hotpotqa | 976 | 986 (+1.1%) | 1033 (+5.8%) |
+| multi_news | 937 | 939 (+0.3%) | 971 (+3.7%) |
+| qasper | 424 | 424 (-0.1%) | 440 (+3.8%) |
+| mixed | 327 | 319 (-2.7%) | 321 (-2.1%) |
+
+- **The choice of matchings makes no clear difference here.** Sending the largest rounds first does
+  help on the four LongBench workloads.
+- One reason: there is little to win. If every round waited for its largest transfer, round-robin
+  would cost only 2-8% more than max-weight on these demands. The megakernel has no such barrier.
+- Not explained: why max-weight is slower on `mixed`.
+- The transfer settings were calibrated with max-weight.
+- Methods: `deliverance_unique_round_robin` and `deliverance_unique_round_robin_oblivious`. Data:
+  `local/decomposition-20261230`.
+
 ### 3. Weighted admission (dispatch vs combine)
 
 **Today** (`admit` in [transport.cuh](../backend/transport.cuh)): a free lane takes the first
@@ -349,7 +370,8 @@ the limit.
 
 **Second: evaluation**
 
-- [ ] Compare max-weight matching with a round-robin decomposition inside the megakernel
+- [x] Compare max-weight matching with a round-robin decomposition inside the megakernel
+- [ ] Find out how skewed demand must be before max-weight wins
 - [ ] Calibrate on one batch and measure on another. Today both use the same batch
 
 **Later: weighted admission**

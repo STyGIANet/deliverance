@@ -6,7 +6,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, UNIQUE_METHOD
+from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, UNIQUE_KERNELS
+from megatron.core.tensor_parallel import all_to_all
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from deliverance.integration import routed
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -37,6 +38,20 @@ class BvN(Base):
         return _BvnExchange.apply(self, self.plan, True, y.contiguous())[0]
 
 
+class UniqueBvN(UniqueAlltoAllDispatcher):
+    """BvN stages over distinct rows. The small assignment lists use one all-to-all."""
+
+    def token_dispatch(self, rows, lists):
+        self._maybe_warm_up_p2p()
+        self.plan = _bvn_plan(self.unique, self.ep_rank)
+        send, recv = self.demand[self.ep_rank].tolist(), self.demand[:, self.ep_rank].tolist()
+        lists = all_to_all(self.ep_group, lists, recv, send, self.use_nccl_stream)
+        return _BvnExchange.apply(self, self.plan, False, rows)[0], lists
+
+    def token_combine(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
+        return _BvnExchange.apply(self, self.plan, True, hidden_states)[0]
+
+
 def make_bank(layers, methods=METHODS):
     ep = dist.get_world_size()
     if not layers or not 2 <= ep <= 32:
@@ -51,6 +66,7 @@ def make_bank(layers, methods=METHODS):
                 "stock": Base,
                 "stock_unique": UniqueAlltoAllDispatcher,
                 "bvn": BvN,
+                "bvn_unique": UniqueBvN,
                 "original_mw": Eager,
             }[name]
         )
@@ -78,8 +94,9 @@ def make_bank(layers, methods=METHODS):
             d = cls(m.num_local_experts, m.local_expert_indices, c, pg)
             d.compute_schedule = COMPUTE_SCHEDULES.get(name, "static")
             d.persistent_serial = name.endswith("_serial")
-            if name == UNIQUE_METHOD:
+            if name in UNIQUE_KERNELS:
                 d.unique_tokens = True
+                d.decomposition = UNIQUE_KERNELS[name]
                 d.compute_schedule = "queue"
             if name == "persistent_mw_fixed":
                 d.persistent_policy = "fixed"

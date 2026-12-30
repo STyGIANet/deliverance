@@ -75,16 +75,24 @@ int tile_part(int rows, int tile, int prefix, int total, int part, int parts) {
   return end(part + 1) - end(part);
 }
 
-// Maximum-weight matchings of d, sorted by their largest edge. Ties keep their order.
-bool matchings(const int64_t *d, bool blocked[P][P], int *order) {
+enum Decomposition { MaxWeight, RoundRobin, RoundRobinOblivious };
+
+// Cover every pair once. MaxWeight and RoundRobin sort by largest edge, and ties keep their
+// order. Evaluation controls: in round r of RoundRobin, rank i sends to i + r.
+// RoundRobinOblivious is the same without sorting, so it ignores d.
+bool matchings(const int64_t *d, bool blocked[P][P], int *order, int kind) {
   int64_t largest[P - 1] = {};
   for (int r = 0; r < P - 1; ++r) {
     int perm[P];
-    if (!match(d, blocked, perm)) return false;
+    if (kind == MaxWeight) {
+      if (!match(d, blocked, perm)) return false;
+    } else {
+      for (int i = 0; i < P; ++i) perm[i] = (i + r + 1) % P;
+    }
     int64_t high = 0;
     for (int i = 0; i < P; ++i) high = std::max(high, d[i * P + perm[i]]);
     int pos = r;
-    for (; pos && largest[pos - 1] < high; --pos) {
+    for (; kind != RoundRobinOblivious && pos && largest[pos - 1] < high; --pos) {
       largest[pos] = largest[pos - 1];
       std::copy_n(order + (pos - 1) * P, P, order + pos * P);
     }
@@ -201,10 +209,10 @@ extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, i
 // Line src holds P row counts, then assignments per (dst, segment, expert). The local pair
 // is one segment. The layout is documented by Round and Work in the kernel sources.
 extern "C" int make_unique_plan(const int *table, int rank, int experts, int tile, int segments,
-                                int *order, int *buffer) {
+                                int kind, int *order, int *buffer) {
   constexpr int MaxSegments = 4;
   if (rank < 0 || rank >= P || experts < 1 || experts > 65536 || (tile != 32 && tile != 64) ||
-      segments < 1 || segments > MaxSegments)
+      segments < 1 || segments > MaxSegments || kind < MaxWeight || kind > RoundRobinOblivious)
     return -1;
   const int S = segments, line = P + P * S * experts;
   struct Block {
@@ -252,7 +260,7 @@ extern "C" int make_unique_plan(const int *table, int rank, int experts, int til
       }
     peak = std::max(peak, std::max(tx, rx));
   }
-  if (!matchings(d, blocked, order)) return -3;
+  if (!matchings(d, blocked, order, kind)) return -3;
   const int rounds = 1 + (P - 1) * S;
   int *info = buffer + rounds * 8, *work = info + rounds * 2 * experts;
   for (int k = 0; k < rounds; ++k) {
