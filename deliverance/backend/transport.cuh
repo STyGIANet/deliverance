@@ -151,15 +151,26 @@ __device__ __forceinline__ int queue_index(const Args &a, int pos, Queue q) {
   return __shfl_sync(0xffffffff, index, 0);
 }
 
+#ifdef DELIVERANCE_UNIQUE
+#include "unique.cuh"
+constexpr int Local = 1;
+#else
+constexpr int Local = 0;
+#endif
+
 __device__ __forceinline__ void write_dispatch(const Args &a, int k, int stripe) {
   Round r = a.plan[k];
   copy_stripe(inputs(a, r.dst) + int64_t(r.dest) * a.h, a.x + int64_t(r.send) * a.h, r.sent, a,
               stripe);
+#ifdef DELIVERANCE_UNIQUE
+  send_lists(a, k, stripe);
+#else
 #ifdef DELIVERANCE_TRAINING
   if (!a.dp)
 #endif
     for (int i = stripe * Threads + threadIdx.x; i < r.sent; i += a.comm * Threads)
       scores(a, r.dst)[r.dest + i] = a.prob[r.send + i];
+#endif
   // Every writer orders its peer stores before lane zero publishes the stripe.
   if (r.sent) __threadfence_system();
   __syncthreads();
@@ -167,8 +178,12 @@ __device__ __forceinline__ void write_dispatch(const Args &a, int k, int stripe)
 }
 __device__ __forceinline__ void write_return(const Args &a, int k, int stripe) {
   Round r = a.plan[k];
+#ifdef DELIVERANCE_UNIQUE
+  return_sums(a, k, stripe);
+#else
   copy_stripe(returns(a, r.src) + int64_t(r.back) * a.h, a.result + int64_t(r.recv) * a.h,
               r.received, a, stripe);
+#endif
 #ifdef DELIVERANCE_TRAINING
   if (a.dp)
     for (int i = stripe * Threads + threadIdx.x; i < r.received; i += a.comm * Threads)
@@ -176,6 +191,8 @@ __device__ __forceinline__ void write_return(const Args &a, int k, int stripe) {
 #endif
   if (r.received) __threadfence_system();
   __syncthreads();
+  // Kernel completion covers the local round. No peer waits for it.
+  if (Local && !k) return;
   if (!threadIdx.x) publish(flag(a, r.src, region(a, k, 3), a.rank, stripe), a.epoch);
 }
 
@@ -189,13 +206,16 @@ __device__ void admit(const Args &a, int workers) {
   const int t = threadIdx.x & 31, k = t + 1;
   const int n = rounds(a) - 1;
   const bool edge = t < n, lane = t < a.lanes;
+  // With one row per (token, GPU), the local round also needs its sums written.
+  // It is one more return, to this rank and with the lowest priority.
+  const bool own = Local && t == n;
   const Round r = a.plan[edge ? k : 0];
   const int *info = reinterpret_cast<const int *>(a.plan + rounds(a));
-  const int tiles = edge ? info[(k + 1) * 2 * a.experts - 1] : 0;
-  bool send = edge, back = edge;
+  const int tiles = edge || own ? info[(edge ? k + 1 : 1) * 2 * a.experts - 1] : 0;
+  bool send = edge, back = edge || own;
   int issued = 0, active = 0;
   auto start = clock64();
-  for (int remaining = 2 * n;;) {
+  for (int remaining = 2 * n + Local;;) {
     if (clock64() - start > 30000000000ULL) asm volatile("trap;");
     if (lane && active) {
       LocalWord ack(queue_base(a)[Send * Slots + t]);
@@ -241,7 +261,11 @@ __device__ void admit(const Args &a, int workers) {
         unsigned v;
         auto addr = flag(a, a.rank, 0, r.src, 0);
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(addr) : "memory");
+#ifdef DELIVERANCE_UNIQUE
+        LocalWord rows(*(own ? local_completed(a) : queue_base(a) + Completed + t));
+#else
         LocalWord rows(queue_base(a)[Completed + t]);
+#endif
         inverse = v >= a.epoch && rows.load(cuda::memory_order_acquire) == tiles;
       }
       candidates = __ballot_sync(0xffffffff, inverse);
@@ -264,7 +288,8 @@ __device__ void admit(const Args &a, int workers) {
       active = 1u << peer;
       ++issued;
       LocalWord box(queue_base(a)[Return * Slots + t]);
-      box.store(issued * Generation + (returning ? Inverse : 0) + choice + 1,
+      box.store(issued * Generation + (returning ? Inverse : 0) +
+                    (Local && choice == n ? 0 : choice + 1),
                 cuda::memory_order_release);
     }
     --remaining;

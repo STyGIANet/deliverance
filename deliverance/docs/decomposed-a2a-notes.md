@@ -20,6 +20,7 @@ launch penalty is no longer paid.
 
 - Design and interface: [deliverance/README.md](../README.md)
 - Experiments, comparison methods and how to read the results: [persistent.md](persistent.md)
+- Ideas, invariants and TODOs: [megakernel-roadmap.md](megakernel-roadmap.md)
 - Kernel, transport and planner sources: `<MEGATRON_ROOT>/deliverance/backend/`
 
 Usage (from `<MEGATRON_ROOT>`, Qwen3-30B-A3B, all visible GPUs):

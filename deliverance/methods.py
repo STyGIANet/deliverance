@@ -25,6 +25,8 @@ COMPUTE_SCHEDULES = {
 }
 
 
-MEGAKERNEL_METHODS = ("persistent_mw_serial", "persistent_mw_fixed", *COMPUTE_SCHEDULES)
-METHODS = ("stock", "bvn", "original_mw", *MEGAKERNEL_METHODS)
+METHODS = ("stock", "bvn", "original_mw", "persistent_mw_serial", "persistent_mw_fixed", *COMPUTE_SCHEDULES)
+# Prefill only, and not part of the default comparison. Sends each token once per GPU.
+UNIQUE_METHOD = "deliverance_unique"
+MEGAKERNEL_METHODS = (*METHODS[3:], UNIQUE_METHOD)
 TRAIN_METHODS = ("stock", "megatron_ep_overlap", *COMPUTE_SCHEDULES, "bvn", "original_mw")

@@ -1388,6 +1388,40 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
 
     persistent_policy = "joint"
     compute_schedule = "queue"
+    # Inference only: send a token once per GPU instead of once per expert.
+    unique_tokens = False
+
+    def dispatch_preprocess(
+        self, hidden_states: torch.Tensor, routing_map: torch.Tensor, probs: torch.Tensor
+    ):
+        """Route distinct tokens per GPU if requested, otherwise permute one row per expert."""
+        if not self.unique_tokens:
+            return super().dispatch_preprocess(hidden_states, routing_map, probs)
+        from deliverance.backend.unique import route_unique
+
+        if self.shared_experts is not None:
+            raise ValueError("Sending a token once per GPU does not support shared experts")
+        self.hidden_shape = hidden_states.shape
+        self.routing_map = routing_map
+        tuning = getattr(self, "persistent_tuning", None)
+        self.route = route_unique(routing_map, probs, self.ep_group, tuning)
+        # Assignment counts, as on the default path. The transferred rows are route.unique.
+        self.demand = self.route.counts.sum((2, 3), dtype=np.int64)
+        self.schedule = self.route.order
+        self.recv_counts = self.demand[:, self.ep_rank].tolist()
+        self.schedule_cpu_us = None
+        self.use_decomposed = True
+        return hidden_states.view(-1, self.hidden_shape[-1]), probs
+
+    def combine_postprocess(self, hidden_states):
+        """Sum the rows each token received, one per GPU that ran its experts."""
+        if not self.unique_tokens:
+            return super().combine_postprocess(hidden_states)
+        from deliverance.backend.unique import reduce_tokens
+
+        output = reduce_tokens(hidden_states, self.route, self.routing_map.size(0))
+        self.route = None
+        return output.view(self.hidden_shape)
 
     def _build_schedule_impl(self) -> None:
         from deliverance.backend.planner import prepare
@@ -1399,10 +1433,14 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
         self, permuted_tokens, permuted_probs, experts, timing=None, *, borrow_output=False
     ):
         """Borrow the symmetric output only for immediate inference unpermutation."""
-        from deliverance.integration import routed
+        from deliverance.integration import routed, routed_unique
 
         if timing is not None:
             timing.path = "deliverance"
+        if self.unique_tokens:
+            with moe_phase(timing, "persistent", tokens=sum(self.recv_counts)):
+                output = routed_unique(self, permuted_tokens, self.route, experts)
+                return output if borrow_output else output.clone()
         with moe_phase(timing, "persistent", tokens=sum(self.recv_counts)):
             return routed(self, permuted_tokens, permuted_probs, experts, borrow_output=borrow_output)
 

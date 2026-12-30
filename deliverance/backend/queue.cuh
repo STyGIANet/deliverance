@@ -6,7 +6,11 @@ struct Assignment {
 
 __device__ __forceinline__ int *claim_base(const Args &a) {
   // Match state_words(). Use the workspace capacity, including growth slack.
-  return queue_base(a) + SendTicket + 1 + 2 * ((a.cap + M - 1) / M + P * a.experts);
+  return queue_base(a) + SendTicket + 1 + 2 * ((a.cap + M - 1) / M + P * a.experts
+#ifdef DELIVERANCE_UNIQUE
+                                                      * a.segments
+#endif
+                                                      );
 }
 
 // Compute blocks visit the local segment first, then segments in receive

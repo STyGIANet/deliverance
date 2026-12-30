@@ -47,6 +47,10 @@ struct Args {
   float *partial, *dp;
   BF *dw1, *dw2;
 #endif
+#ifdef DELIVERANCE_UNIQUE
+  const int *lists;
+  int64_t stride;
+#endif
 };
 
 #include "transport.cuh"
@@ -150,6 +154,8 @@ extern "C" int launch_backward(cudaStream_t stream, int grid, void *raw) {
   void *params[] = {args};
   return cudaLaunchCooperativeKernel((void *)deliverance_backward, dim3(grid), dim3(Threads), params, 0, stream);
 }
+#elif defined(DELIVERANCE_UNIQUE)
+static_assert(sizeof(Args) == 136);
 #else
 static_assert(sizeof(Args) == 120);
 #endif
@@ -171,6 +177,10 @@ extern "C" int capacity(int *grid) {
 
 extern "C" int launch(cudaStream_t stream, int grid, void *raw) {
   auto *args = static_cast<Args *>(raw);
+#ifdef DELIVERANCE_UNIQUE
+  // Only the tile queue reports completion of the local round.
+  return cudaErrorInvalidConfiguration;
+#endif
   if (args->ready < 0 || args->ready > Joint || (args->ready == Joint && args->dispatch_first) ||
       (args->ready && args->serial == 2) || (args->dispatch_first && args->serial) ||
       args->segments < 1 || args->segments > 4 || (P - 1) * args->segments >= 32 || args->lanes < 1 || args->lanes >= P ||

@@ -1,0 +1,208 @@
+"""Sending a token once per GPU must compute exactly what per-expert sending computes."""
+
+import os
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+
+from deliverance.backend.unique import (
+    END,
+    INDEX,
+    MEMBER,
+    WEIGHT,
+    execute_unique,
+    pack_unique,
+    reduce_tokens,
+    route_unique,
+    segment_rows,
+    unique_plan,
+)
+
+P, E, H = 4, 3, 5
+
+
+def routes(name):
+    g = torch.Generator().manual_seed(7)
+    if name == "empty":
+        return torch.zeros(0, P * E, dtype=torch.bool)
+    m = torch.zeros(1 if name == "one_token" else 97, P * E, dtype=torch.bool)
+    if name == "one_gpu":  # Every token uses all experts of GPU 2.
+        m[:, 2 * E : 3 * E] = True
+    elif name == "no_duplicates":  # One expert on every GPU.
+        m[:, ::E] = True
+    else:
+        m.scatter_(1, torch.rand(m.shape, generator=g).topk(4).indices, True)
+    if name == "skewed":
+        m[: len(m) // 2] = False
+        m[: len(m) // 2, 0] = True
+    return m
+
+
+CASES = ("random", "skewed", "one_gpu", "no_duplicates", "one_token", "empty")
+
+
+def expert(e, x):
+    """Distinct and nonlinear per expert, and exact in float64 for small integers."""
+    return x * x * (e + 1) + x * (e % 3) + e
+
+
+def segments_of(pack, rank, segments):
+    """Yield (dst, segment, tokens, expert of each assignment, lists) in buffer order."""
+    unique = pack.unique[None].expand(P, P).numpy()
+    row = work = 0
+    for dst in range(P):
+        # segment_rows() treats the diagonal as local, so read this rank's own line.
+        rows = segment_rows(unique, segments)[rank, dst]
+        for s in range(segments):
+            count = pack.counts[dst, s]
+            stop = work + int(count.sum())
+            experts = dst * E + torch.arange(E).repeat_interleave(count)
+            yield dst, s, pack.tokens[row : row + rows[s]], experts, pack.lists[:, work:stop]
+            row, work = row + int(rows[s]), stop
+    assert row == len(pack.tokens) and work == pack.lists.size(1)
+
+
+def groups(lists, rows):
+    """Assignments of each row, as the return path reads them."""
+    ends = lists[END, :rows].tolist()
+    return [lists[MEMBER, a:b].long() for a, b in zip([0, *ends[:-1]], ends)]
+
+
+def exchange(x, packs, segments):
+    """Dispatch, compute, sum and return for every rank in one process."""
+    outputs = [torch.zeros_like(v) for v in x]
+    for src, pack in enumerate(packs):
+        for _, _, tokens, experts, lists in segments_of(pack, src, segments):
+            received = x[src][tokens]
+            y = received.new_empty((len(experts), H))
+            weight = lists[WEIGHT].view(torch.float32).double()
+            for a, e in enumerate(experts.tolist()):
+                y[a] = weight[a] * expert(e, received[lists[INDEX, a]])
+            for r, members in enumerate(groups(lists, len(tokens))):
+                outputs[src][tokens[r]] += y[members].sum(0)
+    return outputs
+
+
+@pytest.mark.parametrize("segments", (1, 2, 4))
+@pytest.mark.parametrize("name", CASES)
+def test_matches_direct_sum(name, segments):
+    g = torch.Generator().manual_seed(3)
+    # Different ranks hold different routes, including empty ranks.
+    maps = [routes(CASES[(CASES.index(name) + r) % len(CASES)]) for r in range(P)]
+    x = [torch.randint(-9, 10, (len(m), H), generator=g).double() for m in maps]
+    probs = [torch.randint(1, 256, m.shape, generator=g).double() / 256 for m in maps]
+    packs = [pack_unique(m, p, P, r, segments) for r, (m, p) in enumerate(zip(maps, probs))]
+    for got, v, m, p in zip(exchange(x, packs, segments), x, maps, probs):
+        want = sum(expert(e, v) * (p * m)[:, e, None] for e in range(P * E))
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("segments", (1, 2, 4))
+@pytest.mark.parametrize("name", CASES)
+def test_structure(name, segments):
+    m, rank = routes(name), 1
+    pack = pack_unique(m, torch.rand(m.shape), P, rank, segments)
+    per_gpu = m.view(-1, P, E)
+    assert torch.equal(pack.unique, per_gpu.any(2).sum(0))
+    assert torch.equal(pack.counts.sum(1), per_gpu.sum(0))
+    seen, sent = torch.zeros_like(m, dtype=torch.int64), torch.zeros(len(m), P)
+    for dst, s, tokens, experts, lists in segments_of(pack, rank, segments):
+        assert dst != rank or not s or not len(tokens)
+        sent[tokens, dst] += 1
+        index = lists[INDEX].long()
+        seen[tokens[index], experts] += 1
+        members = groups(lists, len(tokens))
+        for r, a in enumerate(members):
+            # The segment holds every expert this token needs on this GPU.
+            assert len(a) == m[tokens[r], dst * E : (dst + 1) * E].sum() and (index[a] == r).all()
+        if members:
+            assert torch.equal(torch.cat(members).sort().values, torch.arange(len(experts)))
+    assert torch.equal(seen, m.long())  # Every assignment exactly once.
+    assert torch.equal(sent, per_gpu.any(2).float())  # One row per token and GPU.
+
+
+@pytest.mark.parametrize("segments", (1, 2, 4))
+def test_plan_offsets(segments):
+    """Both ends of every segment agree, and buffers are filled exactly once."""
+    maps = [routes(CASES[r]) for r in range(P)]
+    packs = [pack_unique(m, m.float(), P, r, segments) for r, m in enumerate(maps)]
+    unique = np.stack([p.unique.numpy() for p in packs])
+    counts = np.stack([p.counts.numpy() for p in packs])
+    order = np.stack([(np.arange(P) + k) % P for k in range(1, P)])
+    tile, rounds = 32, 1 + (P - 1) * segments
+    plans = [unique_plan(unique, counts, r, order, tile)[0] for r in range(P)]
+    row = [p[: 8 * rounds].reshape(-1, 8) for p in plans]
+    work = [p[-5 * rounds :].reshape(-1, 5) for p in plans]
+    info = [p[8 * rounds : -5 * rounds].reshape(rounds, 2, E) for p in plans]
+    for r in range(P):
+        for start, size in ((row[r][:, 2], row[r][:, 6]), (row[r][:, 3], row[r][:, 7]),
+                            (work[r][:, 0], work[r][:, 3]), (work[r][:, 1], work[r][:, 4])):
+            used = np.concatenate([np.arange(a, a + n) for a, n in zip(start, size)])
+            assert np.array_equal(np.sort(used), np.arange(size.sum()))
+        assert np.array_equal(info[r][:, 0, -1], work[r][:, 4])
+        for k in range(rounds):
+            dst = row[r][k, 0]
+            # The receiver of my round k stores it where I write it.
+            assert row[dst][k, 1] == r and row[dst][k, 3] == row[r][k, 4]
+            assert row[dst][k, 5] == row[r][k, 2] and row[dst][k, 7] == row[r][k, 6]
+            assert work[dst][k, 1] == work[r][k, 2] and work[dst][k, 4] == work[r][k, 3]
+
+
+def gpu_routes(name, tokens, ep, n, rank):
+    g = torch.Generator().manual_seed(100 + rank)
+    m = torch.zeros(tokens, ep * n, dtype=torch.bool)
+    score = torch.rand(m.shape, generator=g)
+    if name == "hot":  # Most tokens use one GPU heavily.
+        score[: tokens * 3 // 4, 2 * n : 2 * n + 6] += 1
+    elif name == "one_gpu":
+        score[:, :n] += 1
+    elif name == "uneven" and rank % 3 == 0:
+        m, score = m[:1], score[:1]
+    elif name == "empty_rank" and rank == 1:
+        return m[:0]
+    return m.scatter_(1, score.topk(8).indices, True)
+
+
+@pytest.mark.skipif("RANK" not in os.environ, reason="Run with torch.distributed.run")
+def test_kernel_matches_default():
+    """The kernel must agree with today's kernel and with an FP32 sum of its rows."""
+    from deliverance import Deliverance, configure_kernel, current_tuning
+
+    if not dist.is_initialized():
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        dist.init_process_group("nccl")
+    ep, rank, (h, f, n) = dist.get_world_size(), dist.get_rank(), (256, 128, 16)
+    initial = current_tuning()
+    g = torch.Generator(device="cuda").manual_seed(rank)
+    scale = 1 / h**0.5
+    w1 = (torch.randn(n, 2 * f, h, device="cuda", generator=g) * scale).bfloat16()
+    w2 = (torch.randn(n, h, f, device="cuda", generator=g) * scale).bfloat16()
+    failures = []
+    for tuning in ((64, 4, 4, 4, 4), (64, 3, 8, 2, 2), (32, 4, 16, 1, 1), (32, 3, 3, 7, 4)):
+        configure_kernel(tuning)
+        for name in ("random", "hot", "one_gpu", "uneven", "empty_rank", "random"):
+            m = gpu_routes(name, 700, ep, n, rank).cuda()
+            p = torch.rand(m.shape, device="cuda", generator=g) * m
+            x = torch.randn(len(m), h, device="cuda", generator=g).bfloat16()
+            layer = Deliverance()
+            with torch.inference_mode():
+                route = route_unique(m, p, layer.ep_group)
+                got = reduce_tokens(execute_unique(layer, x, route, (w1, w2)), route, len(m))
+                expert_id, token = m.T.nonzero(as_tuple=True)
+                counts = route.counts.sum(2)
+                rows = layer(x[token], p[token, expert_id], w1, w2, counts)
+                want = torch.zeros(len(m), h, device="cuda").index_add_(0, token, rows.float())
+            error = (got.float() - want).norm() / want.norm().clamp_min(1e-7)
+            # At most eight BF16 roundings separate the two sums.
+            row_error = (got.float() - want).norm(dim=1) / want.norm(dim=1).clamp_min(1e-7)
+            worst = row_error.max() if len(m) else error
+            bad = torch.stack((error, worst)).nan_to_num(1e9)
+            dist.all_reduce(bad, op=dist.ReduceOp.MAX)
+            if rank == 0:
+                print(tuning, name, "relative error %.1e, worst row %.1e" % tuple(bad.tolist()))
+            if bad[0] > 5e-3 or bad[1] > 2e-2:
+                failures.append((tuning, name, bad.tolist()))
+    configure_kernel(initial)
+    assert not failures, failures

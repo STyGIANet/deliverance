@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS
+from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, UNIQUE_METHOD
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from deliverance.integration import routed
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -72,6 +72,9 @@ def make_bank(layers, methods=METHODS):
             d = cls(m.num_local_experts, m.local_expert_indices, c, pg)
             d.compute_schedule = COMPUTE_SCHEDULES.get(name, "static")
             d.persistent_serial = name.endswith("_serial")
+            if name == UNIQUE_METHOD:
+                d.unique_tokens = True
+                d.compute_schedule = "queue"
             if name == "persistent_mw_fixed":
                 d.persistent_policy = "fixed"
             bank[name].append(d)

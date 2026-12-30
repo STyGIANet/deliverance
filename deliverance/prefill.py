@@ -9,7 +9,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, record_placement
+from deliverance.methods import (
+    COMPUTE_SCHEDULES,
+    MEGAKERNEL_METHODS,
+    METHODS,
+    UNIQUE_METHOD,
+    record_placement,
+)
 from deliverance.calibration import Calibration
 from deliverance.controls import make_bank
 from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -38,7 +44,7 @@ def setup(model, *, method="calibrate"):
                 for layer, a, b in zip(model.decoder.layers, first, second, strict=True)
             ]
         }
-    elif method in METHODS:
+    elif method in (*METHODS, UNIQUE_METHOD):
         bank = make_bank(layers, (method,))
     else:
         raise ValueError(f"Unknown prefill method {method}")
@@ -52,7 +58,8 @@ def verify_launches(bank, expected):
     if any(d.completed != expected for d in bank.get("tbo_prefill", ())):
         raise RuntimeError("Missing TBO decoder layer or microbatch")
     for name, dispatchers in bank.items():
-        if COMPUTE_SCHEDULES.get(name, "static") != "static" and any(
+        queued = name == UNIQUE_METHOD or COMPUTE_SCHEDULES.get(name, "static") != "static"
+        if queued and any(
             getattr(d, "pooled_runs", 0) != expected for d in dispatchers
         ):
             raise RuntimeError(f"Missing pooled launches for {name}")

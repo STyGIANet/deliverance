@@ -62,7 +62,7 @@ class _ControlRouted(torch.autograd.Function):
         return None, None, exchange(dx, True), exchange(dp, True), *grads
 
 
-def routed(d, x, p, experts, *, borrow_output=False):
+def _check(d):
     c = d.config
     if (
         not c.moe_grouped_gemm
@@ -88,6 +88,19 @@ def routed(d, x, p, experts, *, borrow_output=False):
         raise ValueError(
             "Deliverance forward needs EP/TP1 unpadded BF16 grouped bias-free SwiGLU with FP32 routing"
         )
+
+
+def routed_unique(d, x, route, experts):
+    """Inference with each token sent once per GPU. The result is borrowed."""
+    from .backend.unique import execute_unique
+
+    _check(d)
+    return execute_unique(d, x, route, expert_weights(experts, d.num_local_experts))
+
+
+def routed(d, x, p, experts, *, borrow_output=False):
+    _check(d)
+    c = d.config
     weights = expert_weights(experts, d.num_local_experts)
     if torch.is_grad_enabled():
         if c.gradient_accumulation_fusion:

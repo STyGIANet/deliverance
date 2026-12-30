@@ -92,9 +92,15 @@ class _TrainArgs(_Args):
     ]
 
 
+class _UniqueArgs(_Args):
+    _fields_ = [("lists", ct.c_void_p), ("stride", ct.c_int64)]
+
+
 @functools.lru_cache(None)
-def library(arch, rows, stages, ep, training=False):
+def library(arch, rows, stages, ep, training=False, unique=False):
     validate_ep(ep)
+    if training and unique:
+        raise NotImplementedError("Sending a token once per GPU currently supports inference only")
     import fcntl
 
     src = Path(__file__).with_name("deliverance.cu")
@@ -118,6 +124,7 @@ def library(arch, rows, stages, ep, training=False):
     key = hashlib.sha256(
         src.read_bytes()
         + bytes([training, ep])
+        + (b"unique" if unique else b"")
         + b"".join(header.read_bytes() for header in sorted(src.parent.glob("*.cuh")))
         + str(include.resolve()).encode()
         + (include / "cutlass/version.h").read_bytes()
@@ -134,6 +141,7 @@ def library(arch, rows, stages, ep, training=False):
                         nvcc,
                         "-std=c++17",
                         *(["-DDELIVERANCE_TRAINING"] if training else []),
+                        *(["-DDELIVERANCE_UNIQUE"] if unique else []),
                         "-I" + str(include),
                         f"-DDELIVERANCE_EP={ep}",
                         f"-DTILE_ROWS={rows}",
@@ -154,7 +162,7 @@ def library(arch, rows, stages, ep, training=False):
     lib.launch.argtypes = [
         ct.c_void_p,
         ct.c_int,
-        ct.POINTER(_TrainArgs if training else _Args),
+        ct.POINTER(_TrainArgs if training else _UniqueArgs if unique else _Args),
     ]
     lib.pooled_capacity.argtypes = lib.capacity.argtypes
     lib.launch_pooled.argtypes = lib.launch.argtypes
@@ -201,7 +209,8 @@ def state_words(cap, tile_rows, experts, ep):
 
 class Workspace:
     @torch.inference_mode(False)
-    def __init__(self, group, h, f, cap):
+    def __init__(self, group, h, f, cap, unique=False):
+        self.unique = unique
         self.rank = dist.get_rank(group)
         self.epoch = 0
         self.cap = cap
@@ -217,7 +226,7 @@ class Workspace:
 
     def configure(self, tuning):
         rows, stages, self.comm, self.lanes, self.segments = group_tuning(tuning, self.ep)
-        self.lib = library(self.arch, rows, stages, self.ep)
+        self.lib = library(self.arch, rows, stages, self.ep, unique=self.unique)
         self.grid = ct.c_int()
         check(self.lib.capacity(ct.byref(self.grid)))
         if (
@@ -259,7 +268,7 @@ class Workspace:
                 flush=True,
             )
         self.buf = symm.empty(
-            self.header + cap * (4 * h + 4), dtype=torch.uint8, device="cuda"
+            self.header + cap * (4 * h + (16 if self.unique else 4)), dtype=torch.uint8, device="cuda"
         )
         self.buf[:self.header].zero_()
         self.handle = symm.rendezvous(self.buf, group=group)
@@ -284,6 +293,29 @@ class Workspace:
         dist.barrier(group=group)
 
 
+    def plan_table(self, plan, device):
+        """Copy a pinned plan to a reused device buffer."""
+        table = self.plan_buffers.get(plan.numel())
+        if table is None:
+            with torch.inference_mode(False):
+                table = torch.empty(plan.numel(), device=device, dtype=torch.int32)
+            self.plan_buffers[plan.numel()] = table
+        table.copy_(plan, non_blocking=True)
+        return table
+
+    def clear_state(self, experts, tuning, device):
+        """Queue state with one tile group per (source, segment, expert)."""
+        segments = tuning[4]
+        words = state_words(self.cap, tuning[0], experts * segments, self.ep)
+        words += 2 * (1 + (self.ep - 1) * segments) + 1
+        if self.state is None or words > self.state.numel():
+            with torch.inference_mode(False):
+                if self.state is not None:
+                    self.state.record_stream(self.stream)
+                self.state = torch.empty(words, device=device, dtype=torch.int32)
+        self.state[:words].zero_()
+
+
 _ARENAS = {}
 
 
@@ -298,15 +330,15 @@ def configure_kernel(tuning):
     dist.barrier()
 
 
-def workspace(group, h, f, peak):
-    key = (group, h, f)
+def workspace(group, h, f, peak, unique=False):
+    key = (group, h, f, unique)
     a = _ARENAS.get(key)
     if a is None or peak > a.cap:
         cap = max(64, 1 << (peak - 1).bit_length())
         if a is not None:
             a.stream.synchronize()
             dist.barrier(group=group)
-        a = _ARENAS[key] = Workspace(group, h, f, cap)
+        a = _ARENAS[key] = Workspace(group, h, f, cap, unique)
     if torch.cuda.current_stream() != a.stream:
         # Same arena is shared across layers. Serialize reuse across inference streams.
         new = torch.cuda.current_stream()
