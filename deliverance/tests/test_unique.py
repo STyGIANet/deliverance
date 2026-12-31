@@ -1,5 +1,6 @@
 """Sending a token once per GPU must compute exactly what per-expert sending computes."""
 
+import itertools
 import os
 
 import numpy as np
@@ -186,6 +187,16 @@ def test_native_plan(segments):
                 order, plan, _ = native_plan(table, rank, 16, tile, segments, kind)
                 assert np.array_equal(order, want_order)
                 assert np.array_equal(plan.numpy(), want)
+            gpus = np.array([0, 4, 1, 5, 2, 6, 3, 7])
+            renumbered = np.empty_like(shift)
+            renumbered[:, gpus] = gpus[shift]
+            kind = "round_robin_oblivious"
+            order, plan, _ = native_plan(table, rank, 16, tile, segments, kind, gpus)
+            assert np.array_equal(order, renumbered)
+            want, _ = unique_plan(unique, counts, rank, renumbered, tile)
+            assert np.array_equal(plan.numpy(), want)
+            with pytest.raises(ValueError, match="every rank once"):
+                native_plan(table, rank, 16, tile, segments, kind, [0] * 8)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs a GPU")
@@ -247,7 +258,7 @@ def test_kernel_matches_default():
             x = torch.randn(len(m), h, device="cuda", generator=g).bfloat16()
             layer = Deliverance()
             with torch.inference_mode():
-                kind = DECOMPOSITIONS[len(kinds) % 3]
+                kind = DECOMPOSITIONS[len(kinds) % len(DECOMPOSITIONS)]
                 kinds.append(kind)
                 route = route_unique(m, p, layer.ep_group, decomposition=kind)
                 got = reduce_tokens(execute_unique(layer, x, route, (w1, w2)), route.tokens, len(m))
@@ -305,3 +316,84 @@ def test_alltoall_matches_direct_sum(method):
         dist.all_reduce(good, op=dist.ReduceOp.MIN)
         assert good, name
         assert d.unique.sum() <= d.demand.sum()
+
+
+def test_min_cut_sides():
+    from deliverance.backend.topology import min_cut_sides
+
+    # Two sockets of two switches of two GPUs, with the ranks in a scrambled order.
+    gpus = np.array([5, 0, 3, 6, 1, 4, 7, 2])
+    level = np.array([[int(a // 4 != b // 4) + int(a // 2 != b // 2) for b in gpus] for a in gpus])
+    sides = min_cut_sides(2.0**-level * (gpus[:, None] != gpus))
+    assert np.array_equal(sides, (gpus // 4) ^ (gpus[0] // 4))
+    assert min_cut_sides(np.ones((2, 2))).tolist() == [0, 1]
+    with pytest.raises(ValueError, match="even number"):
+        min_cut_sides(np.ones((3, 3)))
+
+
+def best_permutation(d, allowed):
+    """Largest total over every permutation that uses allowed pairs only."""
+    perms = np.array(list(itertools.permutations(range(len(d)))))
+    ranks = np.arange(len(d))
+    usable = allowed[ranks, perms].all(1)
+    return d[ranks, perms].sum(1)[usable].max()
+
+
+@pytest.mark.parametrize("sides", ([0, 0, 0, 0, 1, 1, 1, 1], [0, 1, 1, 0, 1, 0, 0, 1]))
+def test_min_cut_plan(sides):
+    """Each phase is a greedy max-weight decomposition of its own pairs, and the plan is valid."""
+    sides, ranks = np.array(sides), np.arange(8)
+    cross = sides[:, None] != sides
+    for name in ("random", "hot", "one_gpu", "uneven", "empty_rank"):
+        maps = [big_routes(name, 300, r) for r in range(8)]
+        packs = [pack_unique(m, m.float(), 8, r, 2) for r, m in enumerate(maps)]
+        unique = np.stack([p.unique.numpy() for p in packs])
+        counts = np.stack([p.counts.numpy() for p in packs])
+        table = np.concatenate((unique, counts.reshape(8, -1)), 1).astype(np.int32)
+        for rank in range(8):
+            order, plan, peak = native_plan(table, rank, 16, 64, 2, "min_cut", sides=sides)
+            want, want_peak = unique_plan(unique, counts, rank, order, 64)
+            assert np.array_equal(plan.numpy(), want) and peak == want_peak
+            if rank:
+                assert np.array_equal(order, first)  # Every rank must derive the same circuits.
+            first = order
+            mixed, plan, _ = native_plan(table, rank, 16, 64, 2, "min_cut_overlap", sides=sides)
+            assert np.array_equal(mixed, order[[3, 0, 4, 1, 5, 2, 6]])
+            want, _ = unique_plan(unique, counts, rank, mixed, 64)
+            assert np.array_equal(plan.numpy(), want)
+        assert np.array_equal(np.sort(order, 1), np.tile(ranks, (7, 1)))
+        assert np.array_equal(np.sort(np.vstack((ranks, order)), 0), np.tile(ranks[:, None], 8))
+        assert not cross[ranks, order[:3]].any() and cross[ranks, order[3:]].all()
+        for phase, pairs in ((order[:3], ~cross & ~np.eye(8, dtype=bool)), (order[3:], cross)):
+            largest = unique[ranks, phase].max(1)
+            assert np.all(np.diff(largest) <= 0)
+            # Greedy matchings come out by falling total weight, so sorting recovers their order.
+            left = pairs.copy()
+            for perm in phase[np.argsort(-unique[ranks, phase].sum(1), kind="stable")]:
+                assert unique[ranks, perm].sum() == best_permutation(unique, left)
+                left[ranks, perm] = False
+            assert not left.any()
+    with pytest.raises(ValueError, match="equal sides"):
+        native_plan(table, 0, 16, 64, 2, "min_cut", sides=[0] * 8)
+
+
+def test_skew_patterns():
+    """Hot GPUs and sources leave nothing for the matchings to win. Pair skew does."""
+    from deliverance.backend.planner import host_plan
+    from deliverance.skew import demand_bias, lockstep, routing, skew
+
+    ratio = {}
+    for pattern in ("uniform", "hot_gpu", "hot_source", "pairs"):
+        bias, share = demand_bias(pattern, 3, 8, 0)
+        maps = [
+            routing(bias[r], round(2000 * share[r]), 16, 8, torch.Generator().manual_seed(r))
+            for r in range(8)
+        ]
+        assert all((m.sum(1) == 8).all() for m in maps)
+        rows = np.stack([m.view(len(m), 8, 16).any(2).sum(0).numpy() for m in maps])
+        assert min(skew(rows)) >= 1
+        assert (max(skew(rows)) < 1.1) == (pattern == "uniform")
+        best, _, _ = host_plan(rows, rows[..., None], 0, 1, (64, 4, 4, 4, 1))
+        shift = [(np.arange(8) + k) % 8 for k in range(1, 8)]
+        ratio[pattern] = lockstep(rows, shift) / lockstep(rows, best)
+    assert ratio.pop("pairs") > 1.5 and max(ratio.values()) < 1.05, ratio

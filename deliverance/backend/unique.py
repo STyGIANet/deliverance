@@ -26,11 +26,18 @@ from .runtime import (
     pooled_grid,
     workspace,
 )
+from .topology import group_sides
 
 # Order of the four per-assignment lists. See unique.cuh.
 WEIGHT, INDEX, MEMBER, END = range(4)
-# Same order as Decomposition in planner.cpp. The last two are evaluation controls.
-DECOMPOSITIONS = ("max_weight", "round_robin", "round_robin_oblivious")
+# Same order as Decomposition in planner.cpp. The round-robin ones are evaluation controls.
+DECOMPOSITIONS = (
+    "max_weight",
+    "round_robin",
+    "round_robin_oblivious",
+    "min_cut",
+    "min_cut_overlap",
+)
 
 
 @dataclass
@@ -232,15 +239,32 @@ class UniqueRoute:
     tuning: tuple
 
 
-def native_plan(table, rank, experts, tile, segments, decomposition="max_weight"):
-    """unique_plan() and its matchings in one native call. `table` is [P, line] int32."""
+def native_plan(
+    table, rank, experts, tile, segments, decomposition="max_weight", gpu_order=None, sides=None
+):
+    """unique_plan() and its matchings in one native call. `table` is [P, line] int32.
+
+    `gpu_order` renumbers the GPUs of the round-robin circuits, to fit them to a topology.
+    `sides` is the half of each GPU for the min_cut ones. See topology.py.
+    """
     P = len(table)
+    if gpu_order is not None:
+        gpu_order = np.array(gpu_order, dtype=np.int32)
+        circuits = decomposition.startswith("round_robin")
+        if not circuits or sorted(gpu_order.tolist()) != list(range(P)):
+            raise ValueError("Expected round-robin and a GPU order that lists every rank once")
+    layout = gpu_order
+    if decomposition.startswith("min_cut"):
+        layout = np.array(sides, dtype=np.int32)
+        if layout.shape != (P,) or np.any(np.bincount(layout, minlength=2) != P // 2) or P % 2:
+            raise ValueError("Expected two equal sides, numbered 0 and 1")
     order = np.empty((P - 1, P), dtype=np.int32)
     words = (1 + (P - 1) * segments) * (8 + 2 * experts + 5)
     plan = torch.empty(words, dtype=torch.int32, pin_memory=torch.cuda.is_available())
     kind = DECOMPOSITIONS.index(decomposition)
     peak = _host_planner(P).make_unique_plan(
         *(table.ctypes.data, rank, experts, tile, segments, kind),
+        None if layout is None else layout.ctypes.data,
         *(order.ctypes.data, plan.data_ptr()),
     )
     if peak < 1:
@@ -248,7 +272,9 @@ def native_plan(table, rank, experts, tile, segments, decomposition="max_weight"
     return order, plan, peak
 
 
-def route_unique(routing_map, probs, group, tuning=None, decomposition="max_weight"):
+def route_unique(
+    routing_map, probs, group, tuning=None, decomposition="max_weight", gpu_order=None
+):
     ep, rank = dist.get_world_size(group), dist.get_rank(group)
     tuning = group_tuning(current_tuning() if tuning is None else tuning, ep)
     tile, segments, experts = tuning[0], tuning[4], routing_map.size(1) // ep
@@ -256,7 +282,10 @@ def route_unique(routing_map, probs, group, tuning=None, decomposition="max_weig
     table, unique, counts = exchange_counts(pack, group)
     # The GPU writes the lists while the CPU plans.
     tokens, lists = pack.lists(int(unique[rank].sum()), int(counts[rank].sum()))
-    order, plan, peak = native_plan(table, rank, experts, tile, segments, decomposition)
+    sides = group_sides(group) if decomposition.startswith("min_cut") else None
+    order, plan, peak = native_plan(
+        table, rank, experts, tile, segments, decomposition, gpu_order, sides
+    )
     return UniqueRoute(tokens, lists, unique, counts, order, plan, peak, tuning)
 
 

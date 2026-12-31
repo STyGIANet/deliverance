@@ -1391,6 +1391,7 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
     # Inference only: send a token once per GPU instead of once per expert.
     unique_tokens = False
     decomposition = "max_weight"  # Used with unique_tokens. See DECOMPOSITIONS there.
+    gpu_order = None  # Optional numbering of the GPUs in round-robin circuits.
     list_bytes = 16  # Per assignment, when sending a token once per GPU. See unique.cuh.
 
     def dispatch_preprocess(
@@ -1407,7 +1408,7 @@ class MoEDeliveranceDispatcher(MoEDecomposedAlltoAllDispatcher):
         self.routing_map = routing_map
         tuning = getattr(self, "persistent_tuning", None)
         self.route = route_unique(
-            routing_map, probs, self.ep_group, tuning, self.decomposition
+            routing_map, probs, self.ep_group, tuning, self.decomposition, self.gpu_order
         )
         # Assignment counts, as on the default path. The transferred rows are route.unique.
         self.demand = self.route.counts.sum((2, 3), dtype=np.int64)

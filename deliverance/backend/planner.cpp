@@ -75,29 +75,52 @@ int tile_part(int rows, int tile, int prefix, int total, int part, int parts) {
   return end(part + 1) - end(part);
 }
 
-enum Decomposition { MaxWeight, RoundRobin, RoundRobinOblivious };
+enum Decomposition { MaxWeight, RoundRobin, RoundRobinOblivious, MinCut, MinCutOverlap };
 
 // Cover every pair once. MaxWeight and RoundRobin sort by largest edge, and ties keep their
 // order. Evaluation controls: in round r of RoundRobin, rank i sends to i + r.
-// RoundRobinOblivious is the same without sorting, so it ignores d.
-bool matchings(const int64_t *d, bool blocked[P][P], int *order, int kind) {
+// RoundRobinOblivious is the same without sorting, so it ignores d. The optional gpus[] lists
+// the rank that plays the role of each number in the round-robin circuits.
+//
+// MinCut splits the ranks into the two equal halves given by gpus[], the side of each rank. The
+// first P / 2 - 1 rounds are max-weight matchings inside both halves. The last P / 2 are
+// max-weight matchings on the remaining demand, which all crosses the cut. Each phase is
+// sorted by itself. MinCutOverlap has the same matchings, but alternates the two phases and
+// starts with the cut.
+bool matchings(const int64_t *d, bool blocked[P][P], int *order, int kind, const int *gpus) {
   int64_t largest[P - 1] = {};
+  constexpr int Inside = P / 2 - 1;
+  const bool cut = kind == MinCut || kind == MinCutOverlap;
   for (int r = 0; r < P - 1; ++r) {
     int perm[P];
-    if (kind == MaxWeight) {
+    if (cut && (!r || r == Inside))
+      for (int i = 0; i < P; ++i)
+        for (int j = 0; j < P; ++j)
+          blocked[i][j] = i == j || (gpus[i] != gpus[j]) == (r < Inside);
+    if (kind == MaxWeight || cut) {
       if (!match(d, blocked, perm)) return false;
     } else {
-      for (int i = 0; i < P; ++i) perm[i] = (i + r + 1) % P;
+      for (int i = 0; i < P; ++i) {
+        const int j = (i + r + 1) % P;
+        perm[gpus ? gpus[i] : i] = gpus ? gpus[j] : j;
+      }
     }
     int64_t high = 0;
     for (int i = 0; i < P; ++i) high = std::max(high, d[i * P + perm[i]]);
     int pos = r;
-    for (; kind != RoundRobinOblivious && pos && largest[pos - 1] < high; --pos) {
+    const int first = cut && r >= Inside ? Inside : 0;
+    for (; kind != RoundRobinOblivious && pos > first && largest[pos - 1] < high; --pos) {
       largest[pos] = largest[pos - 1];
       std::copy_n(order + (pos - 1) * P, P, order + pos * P);
     }
     largest[pos] = high;
     std::copy_n(perm, P, order + pos * P);
+  }
+  if (kind == MinCutOverlap) {
+    int phases[(P - 1) * P];
+    std::copy_n(order, (P - 1) * P, phases);
+    for (int r = 0; r < P - 1; ++r)
+      std::copy_n(phases + (r % 2 ? r / 2 : Inside + r / 2) * P, P, order + r * P);
   }
   return true;
 }
@@ -209,10 +232,11 @@ extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, i
 // Line src holds P row counts, then assignments per (dst, segment, expert). The local pair
 // is one segment. The layout is documented by Round and Work in the kernel sources.
 extern "C" int make_unique_plan(const int *table, int rank, int experts, int tile, int segments,
-                                int kind, int *order, int *buffer) {
+                                int kind, const int *gpus, int *order, int *buffer) {
   constexpr int MaxSegments = 4;
   if (rank < 0 || rank >= P || experts < 1 || experts > 65536 || (tile != 32 && tile != 64) ||
-      segments < 1 || segments > MaxSegments || kind < MaxWeight || kind > RoundRobinOblivious)
+      segments < 1 || segments > MaxSegments || kind < MaxWeight || kind > MinCutOverlap ||
+      (kind >= MinCut && (P % 2 || !gpus)))
     return -1;
   const int S = segments, line = P + P * S * experts;
   struct Block {
@@ -260,7 +284,7 @@ extern "C" int make_unique_plan(const int *table, int rank, int experts, int til
       }
     peak = std::max(peak, std::max(tx, rx));
   }
-  if (!matchings(d, blocked, order, kind)) return -3;
+  if (!matchings(d, blocked, order, kind, gpus)) return -3;
   const int rounds = 1 + (P - 1) * S;
   int *info = buffer + rounds * 8, *work = info + rounds * 2 * experts;
   for (int k = 0; k < rounds; ++k) {

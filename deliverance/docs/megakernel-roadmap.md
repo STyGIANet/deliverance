@@ -7,21 +7,22 @@ what must stay true while we do it, and what is still open.
 - How to run and read the experiments: [persistent.md](persistent.md)
 - History of the stream-based design: [decomposed-a2a-notes.md](decomposed-a2a-notes.md)
 
-All paths are relative to `<MEGATRON_ROOT>`. Of the ideas below, only idea 1 is implemented (inference only).
+All paths are relative to `<MEGATRON_ROOT>`. Of the ideas below, idea 1 is implemented (inference only). The other circuit choices in idea 2 exist as evaluation options.
 
 ## Summary
 
 | # | Idea | Status | Why |
 |---|---|---|---|
 | 1 | [Send a token once per GPU](#1-send-a-token-once-per-gpu) | **First**, forward pass works | 25-29% less full prefill time, 32-34% less kernel time |
-| 2 | [Max-weight vs round-robin](#2-max-weight-vs-round-robin-evaluation) inside the megakernel | **Second**, measured | Max-weight is not clearly better: -2.7% to +1.1% full prefill for round-robin |
-| 3 | [Weighted admission](#3-weighted-admission-dispatch-vs-combine) and segment timestamps | Later | A few percent at best in simulation |
+| 2 | [Max-weight vs round-robin](#2-max-weight-vs-round-robin-evaluation) inside the megakernel | **Second**, measured | Choosing pairs by demand does not help here. The order of the circuits does, by 2-3% |
+| 3 | [Weighted admission](#3-weighted-admission-dispatch-vs-combine) and segment timestamps | Shelved | A few percent at best in simulation |
 | 4 | [Finer combine granularity](#4-finer-combine-granularity) | Maybe later | More than 4 segments gains 0-4% in simulation |
-| 5 | [Link-aware decomposition](#5-link-aware-decomposition-research-direction) | Possible research direction | A matching only models GPU ports; real links are shared |
-| 6 | [Copy rate](#6-copy-rate) | Maybe later | Kernel flow about 46 GB/s, plain copy 55-56 GB/s |
+| 5 | [Link-aware decomposition](#5-link-aware-decomposition-research-direction) | Parked, separate project | 2-3% less full prefill time than max-weight on all five workloads |
+| 6 | [Copy rate](#6-copy-rate) | Checked, nothing to fix | The copy loop is near the limit of the traffic pattern |
 | 7 | [Better GEMM tiles](#7-better-gemm-tiles) | Parked | Removing 92% of expert compute did not change kernel time |
+| 8 | [Barrier between circuits](#8-barrier-between-circuits) | Explore later | Max-weight wins with a barrier and strong skew, but not on our workloads |
 
-Ideas 1-3 are the plan, in that order. Ideas 4-7 are kept for reference and may never be pursued.
+Ideas 1 and 2 are the plan, in that order. Idea 3 is shelved. Ideas 4-8 are kept for reference and may never be pursued.
 
 ## Terms
 
@@ -106,8 +107,7 @@ of the gap can be recovered.
 - `[testbed]` Matchings ignore it: a single matching has between 0 and 8 cross-socket flows.
 
 **Not known yet:** whether the gap comes from idle links, collisions on shared links, or a pile-up
-of combines at the end. The segment timestamps in idea 3 should
-answer this.
+of combines at the end. The traces in idea 2 answer part of this.
 
 ## Ideas
 
@@ -227,8 +227,11 @@ keeps the plain order and ignores demand (`rotation` in the raw data).
 | qasper | 424 | 424 (-0.1%) | 440 (+3.8%) |
 | mixed | 327 | 319 (-2.7%) | 321 (-2.1%) |
 
-- **The choice of matchings makes no clear difference here.** Sending the largest rounds first does
-  help on the four LongBench workloads.
+- **The choice of matchings makes no clear difference here.**
+- **Largest first does not help either** (correction, 2026-12-30). The same circuits in shuffled or
+  smallest-first order are as fast: -3.2% to +1.3% kernel time against largest first, on three
+  LongBench workloads. Only the plain order 1, 2, ... 7 is slow, by 2-6%, and by 8% on uniform demand.
+  The cause is the shared cross-socket links: see the link test in idea 5.
 - One reason: there is little to win. If every round waited for its largest transfer, round-robin
   would cost only 2-8% more than max-weight on these demands. The megakernel has no such barrier.
 - Not explained: why max-weight is slower on `mixed`.
@@ -236,15 +239,73 @@ keeps the plain order and ignores demand (`rotation` in the raw data).
 - Methods: `deliverance_unique_round_robin` and `deliverance_unique_round_robin_oblivious`. Data:
   `local/decomposition-20261230`.
 
+**Skew sweep** (2026-12-30). [skew.py](../skew.py) runs the real kernel on synthetic routing with
+adjustable skew. Five patterns: uniform (the baseline), one hot GPU, uneven tokens per source, one preferred partner per
+source, and a random bias per pair.
+
+- Hot GPUs and uneven sources give max-weight nothing to win, even in theory: every matching contains
+  one entry of the large row or column. Only skew between pairs does.
+- With strong pair skew, round-robin would be up to 147% slower if every round waited for its largest
+  transfer. In the kernel the two stay within about 3% at every point, with no trend.
+- On uniform demand (24 samples), round-robin is on average equal to max-weight (-0.3%, standard error
+  0.7%), but single samples range from about -5% to +4%. Treat smaller differences as noise.
+- On the same uniform demand the oblivious order is 7.7% slower (standard error 0.5%).
+- One transfer at a time (1 lane, 1 segment) shows no trend either. The reason is the missing barrier,
+  not the number of lanes.
+- So max-weight should matter only where rounds are synchronized, as with an optical switch. The
+  barrier test in idea 8 confirms this for strong skew.
+- Data: `local/skew-20261230`. One model shape, 8192 tokens per GPU, 3 seeds per point.
+
+**Min cut** (2026-12-30). `[testbed]` [topology.py](../backend/topology.py) finds the cheapest split
+of the GPUs into two equal halves, here the two sockets.
+
+- `min_cut`: max-weight circuits inside both halves first (3), then max-weight circuits across the cut (4).
+- `min_cut_overlap`: the same circuits, but alternating across and inside, starting with across.
+
+Full prefill in ms, median of 16, against max-weight. Renumbered is described in idea 5.
+
+| Workload | Max-weight | `min_cut` | `min_cut_overlap` | Renumbered |
+|---|---|---|---|---|
+| gov_report | 1084 | 1111 (+2.5%) | 1076 (-0.7%) | 1059 (-2.3%) |
+| hotpotqa | 977 | 1024 (+4.8%) | 967 (-1.0%) | 956 (-2.2%) |
+| multi_news | 937 | 955 (+1.8%) | 933 (-0.5%) | 918 (-2.1%) |
+| qasper | 426 | 440 (+3.2%) | 422 (-1.0%) | 413 (-3.1%) |
+| mixed | 329 | 321 (-2.3%) | 327 (-0.4%) | 319 (-3.1%) |
+
+- Overlapping the two phases is what helps: 2-6% on the LongBench workloads with the same circuits.
+- **Demand does not help in either half.** We swapped one half at a time between `min_cut_overlap` and
+  renumbered (kernel time, 16 layers per workload). No swap clearly beats renumbered, and random pairs
+  match or beat `min_cut_overlap` on all five workloads.
+- Renumbered's own circuits sorted largest first are 0.8-5.5% slower, so the rotation order matters.
+- Splitting each half again (numbering 0, 4, 2, 6, 1, 5, 3, 7) is within 2% of renumbered on LongBench
+  and 10% slower on `mixed`. There, four GPUs send almost everything, and this numbering puts them next
+  to each other. Transfers inside a half do not slow each other down, so there is nothing to gain here.
+- Data: `local/min-cut-20261230` (`prefill`, `swap`, `recursive`).
+
+**Traces** (2026-12-30). `[testbed]` Timestamps for every transfer, 8 layers per workload. The code is a
+patch for a copy of the repo (`local/min-cut-20261230/trace/trace.patch`) and is not in the kernel.
+
+- The speed of a GPU depends on what it sends at the same time. With four transfers in flight:
+
+| Across sockets / inside | 1 / 3 | 2 / 2 | 3 / 1 | 4 / 0 |
+|---|---|---|---|---|
+| GB/s | 40 | 35 | 26 | 22 |
+
+- Max-weight has three across for 32% of the time, renumbered for 24%.
+- This mix explains about half of the gap to renumbered for max-weight and `min_cut` on LongBench, and
+  almost none of it for `min_cut_overlap` or on `mixed`.
+- **Not explained:** the rest of the gap. The suspect is several GPUs sending to one receiver. Time with
+  six or more incoming transfers: 7% for renumbered, 10% for the others.
+
 ### 3. Weighted admission (dispatch vs combine)
 
 **Today** (`admit` in [transport.cuh](../backend/transport.cuh)): a free lane takes the first
 eligible dispatch in matching order. A combine is taken only if no dispatch is eligible. Nothing
 looks at how loaded the peer is.
 
-> **Update (2026-12-29):** see the [design](weighted-admission-design.md). In simulation, the scoring
-> below ("busiest peer first") is slower than today, because all GPUs pick the same peers. The design
-> keeps matching order and uses `w` only to choose between the next dispatch and the next combine.
+> **Shelved (2026-12-31).** In simulation, the scoring below ("busiest peer first") is slower than
+> today, because all GPUs pick the same peers. Keeping matching order and using `w` only to choose
+> between the next dispatch and the next combine gains a few percent at best.
 
 **Proposal:** score every eligible transfer and take the highest.
 
@@ -325,18 +386,80 @@ matchings to balance traffic across groups of GPUs. It never changed what was in
 **Known cost:** `[testbed]` there are 32 directed cross-socket pairs and room for 4 full-rate flows
 per round, so a decomposition that never shares a link needs at least 8 rounds instead of 7.
 
+**Link test** (2026-12-30). `[testbed]` Kernel time of fixed circuit sets that ignore demand. "Renumbered"
+is the plain order 1, 2, ... 7 with GPUs numbered 0, 4, 1, 5, 2, 6, 3, 7, so its circuits alternate
+between all and no cross-socket traffic. Uniform is against the mean of 12 shuffled orders, the real
+workloads (16 layers each) against max-weight.
+
+| | Uniform | gov_report | hotpotqa | multi_news | qasper | mixed |
+|---|---|---|---|---|---|---|
+| Plain | +9.4% | +3.4% | +7.1% | +2.9% | +5.2% | -1.5% |
+| Bunched cross-socket circuits | +5.0% | +3.2% | +4.1% | +3.0% | +4.0% | -3.5% |
+| Spread cross-socket circuits | -3.0% | -1.1% | 0.0% | -3.7% | -1.4% | -6.2% |
+| **Renumbered** | **-3.8%** | **-5.3%** | **-3.3%** | **-5.1%** | **-3.9%** | **-5.1%** |
+
+- Renumbering turns the slowest order into the fastest. On uniform demand it changes only which links
+  are used, so the links cause the slowdown.
+- It beats max-weight on all five workloads in kernel time and in full prefill (ms, median of 16):
+
+| | gov_report | hotpotqa | multi_news | qasper | mixed |
+|---|---|---|---|---|---|
+| Max-weight | 1085 | 976 | 937 | 425 | 328 |
+| Renumbered | 1063 (-2.0%) | 956 (-2.0%) | 918 (-2.1%) | 413 (-2.9%) | 319 (-2.7%) |
+
+- Analysis only: method `deliverance_unique_round_robin_renumbered`, with the numbering in
+  `DELIVERANCE_GPU_ORDER`. The numbering fits this server and is not derived from the topology.
+
+**Why the order matters**
+
+- `[testbed]` Measured: 0->4 and 1->5 together get 27.7 GB/s each, against 55 alone. 0->2 and 1->3
+  together keep 56 each. So a neighbour pair shares one link, for cross-socket traffic only.
+- With even demand, that link carries 8 transfers and a GPU port only 7. The link is the bottleneck, so
+  any time it sits idle is lost. Bunching the cross-socket circuits leaves it idle before and after.
+- A fluid simulation with this link reproduces the 17 measured orders (correlation 0.85; 0.42 with GPU
+  ports only). It then predicted 20 unseen circuit sets before they were timed: correlation 0.95.
+  Predicted fastest four: 10.0 ms. Predicted slowest four: 11.2 ms. Max-weight: 10.5 ms.
+- The simulation gets the ranking right, not the time: it predicts 6.6-8.4 ms. Uniform demand only.
+- Data and scripts: `local/links-20261230`.
+
 **Open questions**
 
+- Does the link model also predict the best circuits for real, uneven demand?
 - Why was `joint_cut` removed: no gain, or simplification? (Ask Vamsi.)
 - Should links constrain the decomposition, the admission policy, or both? With 4 lanes, up to 4
   matchings are in flight at once, so a clean decomposition alone does not prevent collisions.
 - Does a split pair (one pair across several rounds) pay off? It would break invariant 4.
-- What already exists? Do a literature check on topology-aware collectives before claiming novelty.
+
+**Related work** (searched 2026-12-30, notes in `local/research_notes`)
+
+- **VarioPath** (Fei et al., arXiv 2609.34340, September 2026, preprint) already does link-aware
+  decomposition of uneven all-to-all on PCIe servers, online, in microseconds per round. It also reroutes
+  through NICs, and cuts Qwen3-30B-A3B prefill by 19-27% against NCCL. **So link-aware decomposition
+  alone is not new.** Its model runs rounds one after another, and it replaces only the exchange.
+- FAST (NSDI 2026) uses Birkhoff matchings online, without shared links inside a server.
+- Amponsah and Addanki (HotOptics 2026) prefer max-weight over Birkhoff for MoE, with a barrier per
+  matching, in simulation. They name matching order with compute overlap as an open problem.
+- Faraj and Yuan (IPDPS 2005) build contention-free phases for even all-to-all on switch trees.
+- NCCL uses the plain rotation inside a node, the slowest order here. Its rounds overlap too.
+- Not found: work that changes only the order of fixed circuits, or that schedules link-aware circuits
+  while rounds overlap each other and the compute. This is a search result, not proof.
 
 ### 6. Copy rate
 
-One flow inside the kernel averages about 46 GB/s, against 55-56 GB/s for a plain GPU-to-GPU copy.
-The 46 includes launch and handoff time, so part of the difference may not be the copy loop.
+Checked on 2026-12-30. `[testbed]` The copy loop is not the limit. GB/s sent per GPU, with the loop
+running alone:
+
+| Traffic | Driver copy | Our loop |
+|---|---|---|
+| One GPU to one, same socket | 56 | 51 |
+| All GPUs, one receiver each, same socket | 55 | 50 |
+| All GPUs, four receivers each (first 4 renumbered circuits) | 30 | 40 |
+
+- The kernel sends about 32 GB/s with four transfers in flight, so about 80% of what this pattern allows.
+- More loads in flight do not help. More stripes help in some patterns, but not in the last one.
+- Receivers reading instead of senders writing is much slower (22 against 40).
+- Not explained: one flow across sockets gives 46, 51 or 55 GB/s, depending on how memory is set up.
+- Data: `local/copy-loop-20261230`.
 
 ### 7. Better GEMM tiles
 
@@ -349,6 +472,35 @@ the six layers above.
 
 **Revisit if** the interconnect is much faster, the experts are larger, or ideas 1-6 make compute
 the limit.
+
+### 8. Barrier between circuits
+
+**Explore later.** All ranks finish a circuit before any rank starts the next, first for dispatch, then
+for combine. This breaks invariant 1, so it is an experiment and not a plan.
+
+Tested on 2026-12-30 with one transfer at a time, then removed from the kernel:
+
+- **Synthetic, strongly skewed demand:** max-weight beats round-robin by 22-30% in kernel time. Without
+  the barrier the two tie.
+- **Uniform demand:** the barrier makes both faster (8-13%), probably because two ranks no longer send
+  to the same receiver.
+- **Real workloads:** no clear winner. Full prefill in ms, without -> with the barrier:
+
+| Workload | Max-weight | Round-robin | Renumbered |
+|---|---|---|---|
+| gov_report | 1298 -> 1331 | 1296 -> 1322 | 1266 -> 1343 |
+| hotpotqa | 1206 -> 1221 | 1203 -> 1235 | 1157 -> 1226 |
+| multi_news | 1122 -> 1169 | 1127 -> 1178 | 1097 -> 1161 |
+| qasper | 535 -> 529 | 537 -> 528 | 521 -> 526 |
+| mixed | 398 -> 398 | 387 -> 376 | 374 -> 381 |
+
+- One transfer at a time is 17-27% slower than four, so all of these are slower than the normal kernel.
+- With the barrier, renumbered loses its lead on LongBench: circuits no longer overlap, so their order
+  stops mattering.
+- To bring it back: `git apply local/one-transfer-20261230/barrier.patch` (written against `46a2d7cc3`),
+  then set `DELIVERANCE_BARRIER=1`. Results are in the same folder.
+
+**Worth exploring:** more skewed models or workloads, and a barrier with several transfers in flight.
 
 ## TODO
 
@@ -371,18 +523,22 @@ the limit.
 **Second: evaluation**
 
 - [x] Compare max-weight matching with a round-robin decomposition inside the megakernel
-- [ ] Find out how skewed demand must be before max-weight wins
+- [x] Find out how skewed demand must be before max-weight wins (it does not, up to 3.9x)
+- [x] Compare circuits built around the min cut (`min_cut`, `min_cut_overlap`)
+- [ ] Explain the rest of the gap between circuit choices. First check: transfers arriving per receiver
+- [ ] Decide what the paper claims. Demand-aware pairs do not help here, but the circuit order does
 - [ ] Calibrate on one batch and measure on another. Today both use the same batch
 
-**Later: weighted admission**
+**Shelved: weighted admission**
 
-- [ ] Add segment timestamps and explain the gap on the six layers above
-- [ ] Decide whether weighted admission is still worth building
+- [x] Record segment timestamps (as a patch, see the traces in idea 2)
+- [x] Decide whether weighted admission is still worth building (shelved, 2026-12-31)
 
 **Maybe later**
 
-- [ ] Literature check for link-aware decomposition
+- [x] Literature check for link-aware decomposition (VarioPath is very close)
 - [ ] Try more than 4 segments per matching
+- [ ] Barrier between circuits (idea 8)
 
 ## Decision log
 
@@ -394,6 +550,9 @@ the limit.
 | 2026-12-29 | Link-aware decomposition is a possible research direction of its own, separate from weighted admission |
 | 2026-12-29 | Order of work: weighted admission, then max-weight vs round-robin, then sending a token once per GPU |
 | 2026-12-29 | New order: sending a token once per GPU moves to first, because the measured gain is far larger. Weighted admission moves to later |
+| 2026-12-30 | Link-aware scheduling is a separate project for later. For now we only use published results that improve the current megakernel |
+| 2026-12-31 | Weighted admission is shelved. The idea stays here for reference and its design draft is removed |
+| 2026-12-31 | The barrier is removed from the kernel and kept as an idea to explore later |
 
 ## Usage
 
@@ -404,6 +563,8 @@ source .venv/bin/activate
 python -m pytest -q deliverance/tests                                 # CPU tests
 python -m torch.distributed.run --nproc-per-node 8 -m pytest -q \
   deliverance/tests/test_unique.py -k "kernel or alltoall"            # once-per-GPU kernel and baseline, 8 GPUs
+python -m deliverance.exclusive python -m torch.distributed.run --nproc-per-node 8 \
+  --module deliverance.skew --out local/skew.csv                      # demand skew sweep, 8 GPUs
 MODES="longbench_qasper" bash deliverance/scripts/run_inference.sh    # one workload
 bash deliverance/scripts/run_inference.sh                             # all workloads
 ```

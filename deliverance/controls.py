@@ -1,6 +1,7 @@
 """Full-model controls. All dispatch the same uncompressed assignment layout."""
 
 import copy
+import os
 
 import numpy as np
 import torch
@@ -97,6 +98,8 @@ def make_bank(layers, methods=METHODS):
             if name in UNIQUE_KERNELS:
                 d.unique_tokens = True
                 d.decomposition = UNIQUE_KERNELS[name]
+                if name.endswith("_renumbered"):
+                    d.gpu_order = [int(i) for i in os.environ["DELIVERANCE_GPU_ORDER"].split(",")]
                 d.compute_schedule = "queue"
             if name == "persistent_mw_fixed":
                 d.persistent_policy = "fixed"
