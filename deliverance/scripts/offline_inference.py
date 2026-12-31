@@ -181,3 +181,5 @@ base._run_async = run_async
 
 if __name__ == "__main__":
     base.main()
+    if dist.is_initialized():
+        dist.destroy_process_group()
