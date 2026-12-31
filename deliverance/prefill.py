@@ -37,6 +37,18 @@ def payload(dispatcher):
     return remote(unique), dispatcher.list_bytes * assigned
 
 
+def make_tbo(decoder, layers, method="tbo_prefill"):
+    from deliverance.tbo import TwoBatchLayer
+
+    comm = torch.cuda.Stream()
+    base = method.replace("tbo_prefill", "stock")
+    first, second = (make_bank(layers, (base,))[base] for _ in range(2))
+    return [
+        TwoBatchLayer(block, a, b, comm)
+        for block, a, b in zip(decoder.layers, first, second, strict=True)
+    ]
+
+
 def setup(model, *, method="calibrate"):
     layers = [m for m in model.modules() if isinstance(m, MoELayer)]
     if len(layers) != model.config.num_layers:
@@ -50,17 +62,7 @@ def setup(model, *, method="calibrate"):
     if method in CALIBRATIONS:
         bank = make_bank(layers, ("stock", CALIBRATIONS[method]))
     elif method in TBO_METHODS:
-        from deliverance.tbo import TwoBatchLayer
-
-        comm = torch.cuda.Stream()
-        base = method.replace("tbo_prefill", "stock")
-        first, second = (make_bank(layers, (base,))[base] for _ in range(2))
-        bank = {
-            method: [
-                TwoBatchLayer(layer, a, b, comm)
-                for layer, a, b in zip(model.decoder.layers, first, second, strict=True)
-            ]
-        }
+        bank = {method: make_tbo(model.decoder, layers, method)}
     elif method in (*METHODS, *UNIQUE_METHODS):
         bank = make_bank(layers, (method,))
     else:

@@ -1,4 +1,4 @@
-"""EP maximum-weight decomposition, largest-first ordering and buffer offsets."""
+"""EP matching decomposition, round ordering and buffer offsets."""
 
 import ctypes as ct
 import functools
@@ -128,7 +128,7 @@ def _host_planner(ep):
                 )
                 target.replace(so)
     lib = ct.CDLL(str(so))
-    lib.make_ep_plan.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 5 + [ct.c_void_p] * 2
+    lib.make_ep_plan.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 7 + [ct.c_void_p] * 3
     lib.make_unique_plan.argtypes = [ct.c_void_p] + [ct.c_int] * 5 + [ct.c_void_p] * 3
     return lib
 
@@ -142,6 +142,9 @@ def host_plan(
     pinned=False,
     *,
     tiled=False,
+    cyclic=False,
+    cut_caps=None,
+    bwrecurse=False,
 ):
     """Generate a fresh schedule and launch metadata from this forward's complete counts."""
     P = validate_ep(len(demand))
@@ -160,6 +163,12 @@ def host_plan(
     order = np.empty((P - 1, P), dtype=np.int32)
     words = (1 + (P - 1) * segments) * (8 + 2 * experts)
     plan = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=pinned)
+    if bwrecurse and cut_caps is None:
+        raise ValueError("bwrecurse requires cut capacities")
+    if cut_caps is not None:
+        cut_caps = np.ascontiguousarray(cut_caps, dtype=np.float64)
+        if cyclic or P != 8 or cut_caps.shape != (256, 256):
+            raise ValueError("Recursive cut requires EP8 capacity table and no cyclic override")
     peak = _host_planner(P).make_ep_plan(
         demand.ctypes.data,
         counts.ctypes.data,
@@ -168,6 +177,9 @@ def host_plan(
         tile,
         segments,
         int(tiled),
+        int(cyclic),
+        int(bwrecurse),
+        None if cut_caps is None else cut_caps.ctypes.data,
         order.ctypes.data,
         plan.data_ptr(),
     )
@@ -191,5 +203,8 @@ def prepare(d):
         tuning,
         pinned=True,
         tiled=layout,
+        cyclic=getattr(d, "cyclic", False),
+        cut_caps=getattr(d, "cut_caps", None),
+        bwrecurse=getattr(d, "bwrecurse", False),
     )
     d._prepared = (d.demand, tuning, layout, plan, peak)

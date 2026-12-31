@@ -19,13 +19,21 @@ def record_placement(out, hidden):
     return placement
 
 
+CUT_RECURSE = "recurse"
+BW_RECURSE = "bwrecurse"
+ONLINE_METHODS = ("stock", "tbo_prefill", "deliverance", "cyclic", CUT_RECURSE, BW_RECURSE)
+
 COMPUTE_SCHEDULES = {
     "persistent_mw": "static",
     "deliverance": "queue",
+    "cyclic": "queue",
+    CUT_RECURSE: "queue",
+    BW_RECURSE: "queue",
 }
 
 
-METHODS = ("stock", "bvn", "original_mw", "persistent_mw_serial", "persistent_mw_fixed", *COMPUTE_SCHEDULES)
+METHODS = ("stock", "bvn", "original_mw", "persistent_mw_serial", "persistent_mw_fixed",
+           "persistent_mw", "deliverance")
 # Prefill only, and not part of the default comparison. These send each token once per GPU.
 UNIQUE_METHOD = "deliverance_unique"
 # The same kernel with other matchings.
@@ -41,5 +49,5 @@ UNIQUE_KERNELS = {
     "deliverance_unique_round_robin_renumbered": "round_robin_oblivious",
 }
 UNIQUE_METHODS = ("stock_unique", "tbo_prefill_unique", "bvn_unique", *UNIQUE_KERNELS)
-MEGAKERNEL_METHODS = (*METHODS[3:], *UNIQUE_KERNELS)
-TRAIN_METHODS = ("stock", "megatron_ep_overlap", *COMPUTE_SCHEDULES, "bvn", "original_mw")
+MEGAKERNEL_METHODS = (*METHODS[3:], "cyclic", CUT_RECURSE, BW_RECURSE, *UNIQUE_KERNELS)
+TRAIN_METHODS = ("stock", "megatron_ep_overlap", "persistent_mw", "deliverance", "bvn", "original_mw")

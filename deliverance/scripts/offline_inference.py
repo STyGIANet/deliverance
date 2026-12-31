@@ -168,6 +168,10 @@ def run_sync(args, model, tokenizer, inference_config, requests, prompts_list, s
 
 
 async def run_async(args, *rest):
+    if os.getenv("DELIVERANCE_ONLINE_OUT"):
+        from deliverance.online import run
+
+        return await run(args, *rest)
     """Upstream async runner; the warmup is only implemented for the sync path."""
     if args.prefill_warmup:
         raise ValueError("--prefill-warmup is not supported with --async-mode")

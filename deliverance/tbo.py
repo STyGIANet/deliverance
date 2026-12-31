@@ -170,22 +170,30 @@ def prefill_decoder(decoder, schedules, hidden_states, inference_context, **kwar
         for k in ("attention_mask", "packed_seq_params", "context", "attention_bias")
     ):
         raise ValueError("TBO expects causal attention with dynamic KV metadata")
-    if kwargs.pop("extract_layer_indices", None) or kwargs.pop(
-        "dynamic_inference_decode_only", False
-    ):
+    dummy = getattr(inference_context, "_bookkeeping_no_real_work", False)
+    decode = kwargs.pop("dynamic_inference_decode_only", False)
+    if kwargs.pop("extract_layer_indices", None) or (decode and not dummy):
         raise ValueError("Expected prefill without intermediate extraction")
     if not isinstance(hidden_states, torch.Tensor):
         hidden_states = hidden_states.unwrap()
     if hidden_states.shape[:2] != (inference_context.padded_active_token_count, 1):
         raise ValueError("Expected packed dynamic prefill")
     states, children = [], []
-    for span, ctx in split_context(inference_context):
+    # Idle EP ranks get one masked dummy token. They must still participate
+    # in both dispatches and combines while other ranks process a prompt.
+    single = inference_context.active_token_count == 1
+    parts = [(slice(None), inference_context)] * 2 if single else split_context(inference_context)
+    for span, ctx in parts:
         states.append(hidden_states[span])
         kw = dict(kwargs, inference_context=ctx)
         for name in ("padding_mask", "input_ids"):
             if kw.get(name) is not None:
                 kw[name] = kw[name][:, span]
         children.append(kw)
+    if single:
+        children[1]["padding_mask"] = torch.ones(
+            (1, hidden_states.size(0)), dtype=torch.bool, device=hidden_states.device
+        )
     for i, schedule in enumerate(schedules):
         if i == 0 and schedule.completed == 0:
             # Warmup only. Re-run attention on exactly the same parent input.
@@ -224,7 +232,9 @@ def prefill_decoder(decoder, schedules, hidden_states, inference_context, **kwar
             del captured, observed, expected
         else:
             states = schedule(states, children)
-    merged = torch.cat(states, dim=0)
+        if single:
+            states[1] = states[0]
+    merged = states[0] if single else torch.cat(states, dim=0)
     return (
         decoder.final_layernorm(merged)
         if decoder.final_layernorm is not None

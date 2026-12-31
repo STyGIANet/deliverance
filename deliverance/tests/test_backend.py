@@ -182,6 +182,22 @@ def test_independent_peer_queues():
                 assert sorted(sent) == sorted(returned) == expected
 
 
+def test_cyclic_ep_planner():
+    from deliverance.backend.planner import host_plan
+
+    for ep in (2, 4, 8, 16):
+        counts = np.random.default_rng(42).integers(0, 64, (ep, ep, 4))
+        demand = counts.sum(2)
+        ranks = np.arange(ep)
+        shifts = [(ranks + r) % ep for r in range(1, ep)]
+        expected = sorted(shifts, key=lambda dst: -demand[ranks, dst].max())
+        for rank in ranks:
+            order, _, _ = host_plan(
+                demand, counts, rank, 4, (64, 4, 4, 4, 2), tiled=True, cyclic=True
+            )
+            np.testing.assert_array_equal(order, expected)
+
+
 def test_native_ep8_planner():
     from deliverance.backend.planner import host_plan
 
@@ -866,3 +882,78 @@ def test_variable_ep_plans():
                 for k, (dst, src, tx, rx, dest, back, ns, nr) in enumerate(rounds):
                     assert (rank, dest, tx, ns) == tuple(plans[dst][k, [1, 3, 5, 7]])
                     assert (rank, back, rx, nr) == tuple(plans[src][k, [0, 2, 4, 6]])
+
+
+def test_recursive_cut_ep8():
+    from itertools import combinations, permutations
+
+    from deliverance.backend.planner import host_plan
+    from deliverance.backend.topology import cut_capacities
+
+    ranks = np.arange(8)
+    distance = ranks[:, None] ^ ranks
+    weight = np.select([distance == 0, distance < 2, distance < 4], [0, 4, 2], 1)
+    caps = cut_capacities(weight)
+    assert caps[15, 240] == 110
+    assert caps[3, 12] == 110
+    assert caps[3, 48] == 55
+    assert caps[5, 80] == 110
+
+    def mask(group):
+        return sum(1 << i for i in group)
+
+    def solve(counts, capacity, rank=0, bwrecurse=False):
+        return host_plan(counts.sum(2), counts, rank, counts.shape[2],
+                         (64, 4, 4, 4, 2), tiled=True, cut_caps=capacity, bwrecurse=bwrecurse)[0]
+
+    # With uniform demand the socket cut is tightest. Increasing its bandwidth
+    # makes the heavy same-socket pairs determine the outer split instead.
+    counts = np.full((8, 8, 1), 10)
+    uniform = solve(counts, caps)
+    assert np.all(uniform[:4, :4] >= 4)
+    balanced = solve(counts, caps, bwrecurse=True)
+    np.testing.assert_array_equal(balanced, uniform[[0, 4, 1, 5, 2, 6, 3]])
+    counts[ranks, ranks ^ 1, 0] = 40
+    assert np.all(solve(counts, caps)[:4, :4] >= 4)
+    fast = solve(counts, cut_capacities(weight, pair=110, socket=220))
+    assert all((i ^ 1) in fast[:4, i] for i in ranks)
+    counts[ranks, ranks ^ 1, 0] = 100
+    assert all((i ^ 1) in solve(counts, caps)[:4, i] for i in ranks)
+
+    def check(group, demand, order, start=0):
+        half = len(group) // 2
+        if not half:
+            return
+        splits = []
+        for subset in combinations(group, half):
+            a = sorted(subset)
+            b = sorted(set(group) - set(a))
+            if mask(a) > mask(b):
+                continue
+            bw = caps[mask(a), mask(b)]
+            load = max(demand[np.ix_(a, b)].sum(), demand[np.ix_(b, a)].sum())
+            splits.append((load / bw, -bw, -mask(a), a, b))
+        _, _, _, a, b = max(splits)
+        for src, dst in ((a, b), (b, a)):
+            used = set()
+            for row in order[start:start + half]:
+                chosen = tuple(row[src])
+                assert sorted(chosen) == dst
+                best = max(sum(demand[i, j] for i, j in zip(src, perm))
+                           for perm in permutations(dst) if used.isdisjoint(zip(src, perm)))
+                assert demand[src, list(chosen)].sum() == best
+                used.update(zip(src, chosen))
+        check(a, demand, order, start + half)
+        check(b, demand, order, start + half)
+
+    rng = np.random.default_rng(837)
+    for counts in cases() + [rng.integers(0, 1024, (8, 8, 16)) for _ in range(12)]:
+        order = solve(counts, caps)
+        for rank in ranks:
+            np.testing.assert_array_equal(solve(counts, caps, rank), order)
+            assert sorted(order[:, rank]) == [i for i in ranks if i != rank]
+        check(list(range(8)), counts.sum(2), order)
+        balanced = solve(counts, caps, bwrecurse=True)
+        np.testing.assert_array_equal(balanced[0], order[0])
+        assert sorted(map(tuple, balanced)) == sorted(map(tuple, order))
+        np.testing.assert_array_equal(solve(counts, caps, 7, True), balanced)

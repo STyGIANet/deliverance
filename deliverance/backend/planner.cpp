@@ -1,6 +1,7 @@
 // CPU planner for one expert rank. No device calls or heap allocations.
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 constexpr int P = DELIVERANCE_EP;
@@ -75,6 +76,107 @@ int tile_part(int rows, int tile, int prefix, int total, int part, int parts) {
   return end(part + 1) - end(part);
 }
 
+// Label each directed edge by the size of a child of its lowest common
+// ancestor. Pick the most congested balanced cut, then split both sides.
+// Rows have equal wire size, so the common bytes/row cancels in the score.
+bool split_cut(const int64_t *d, const double *caps, unsigned group, int level[P][P]) {
+  const int half = __builtin_popcount(group) / 2;
+  if (!half) return true;
+  unsigned best = 0;
+  double best_load = -1, best_cap = 0;
+  for (unsigned a = (group - 1) & group; a; a = (a - 1) & group) {
+    const unsigned b = group ^ a;
+    if (a > b || __builtin_popcount(a) != half) continue;
+    const double cap = caps[a * 256 + b];
+    if (!(cap > 0)) return false;
+    int64_t ab = 0, ba = 0;
+    for (unsigned x = a; x; x &= x - 1)
+      for (unsigned y = b; y; y &= y - 1) {
+        int i = __builtin_ctz(x), j = __builtin_ctz(y);
+        ab += d[i * P + j];
+        ba += d[j * P + i];
+      }
+    const double load = std::max(ab, ba) / cap;
+    if (load > best_load || (load == best_load && cap <= best_cap)) {
+      best = a;
+      best_load = load;
+      best_cap = cap;
+    }
+  }
+  if (!best) return false;
+  const unsigned other = group ^ best;
+  for (unsigned x = best; x; x &= x - 1)
+    for (unsigned y = other; y; y &= y - 1) {
+      int i = __builtin_ctz(x), j = __builtin_ctz(y);
+      level[i][j] = level[j][i] = half;
+    }
+  return split_cut(d, caps, best, level) && split_cut(d, caps, other, level);
+}
+
+// Each stage is a union of disjoint regular bipartite graphs. One global
+// assignment is equivalent to independently maximizing each sibling exchange.
+bool recursive_matchings(const int64_t *d, const double *caps, int *order) {
+  if (P != 8) return false;
+  int level[P][P] = {};
+  if (!split_cut(d, caps, 255u, level)) return false;
+  // Prioritize the root cut, then its children. These are send priorities,
+  // so a free lane can advance without waiting for a whole level to finish.
+  int next = 0;
+  for (int width = P / 2; width > 0; width /= 2) {
+    bool blocked[P][P];
+    for (int i = 0; i < P; ++i)
+      for (int j = 0; j < P; ++j)
+        blocked[i][j] = level[i][j] != width;
+    for (int r = 0; r < width; ++r, ++next)
+      if (!match(d, blocked, order + next * P)) return false;
+  }
+  return true;
+}
+
+// Keep the first root matching. Spread each class of traffic across prefixes,
+// weighting root-cut rows twice as heavily as rows within the two halves.
+void bandwidth_order(const int64_t *d, int *order) {
+  constexpr int rounds = 7, full = (1 << rounds) - 1;
+  int64_t total[2][P] = {}, cost[full + 1] = {};
+  for (int r = 0; r < rounds; ++r)
+    for (int i = 0; i < P; ++i)
+      total[r < 4][i] += d[i * P + order[r * P + i]];
+
+  for (int mask = 1; mask < full; mask += 2) {
+    int64_t rows[2][P] = {};
+    for (int r = 0; r < rounds; ++r)
+      if (mask & (1 << r))
+        for (int i = 0; i < P; ++i)
+          rows[r < 4][i] += d[i * P + order[r * P + i]];
+    int depth = __builtin_popcount(mask);
+    for (int c = 0; c < 2; ++c)
+      for (int i = 0; i < P; ++i)
+        cost[mask] += (1 + c) * std::abs(rounds * rows[c][i] - depth * total[c][i]);
+  }
+
+  int path[rounds] = {}, best[rounds] = {};
+  int64_t minimum = INT64_MAX;
+  auto dfs = [&](auto &visit, int mask, int depth, int64_t score) -> void {
+    if (score >= minimum) return;
+    if (mask == full) {
+      minimum = score;
+      std::copy_n(path, rounds, best);
+      return;
+    }
+    for (int r = 1; r < rounds; ++r) {
+      if (mask & (1 << r)) continue;
+      path[depth] = r;
+      int next = mask | (1 << r);
+      visit(visit, next, depth + 1, score + cost[next]);
+    }
+  };
+  dfs(dfs, 1, 1, 0);
+  int original[rounds * P];
+  std::copy_n(order, rounds * P, original);
+  for (int r = 0; r < rounds; ++r)
+    std::copy_n(original + best[r] * P, P, order + r * P);
+}
+
 enum Decomposition { MaxWeight, RoundRobin, RoundRobinOblivious, MinCut, MinCutOverlap };
 
 // Cover every pair once. MaxWeight and RoundRobin sort by largest edge, and ties keep their
@@ -127,7 +229,8 @@ bool matchings(const int64_t *d, bool blocked[P][P], int *order, int kind, const
 }  // namespace
 
 extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, int experts,
-                             int tile, int segments, int tiled,
+                             int tile, int segments, int tiled, int cyclic, int bwrecurse,
+                             const double *cut_caps,
                              int *order, int *buffer) {
   if (rank < 0 || rank >= P || experts < 1 || experts > 65536 || (tile != 32 && tile != 64) ||
       (segments != 1 && segments != 2 && segments != 4))
@@ -147,22 +250,11 @@ extern "C" int make_ep_plan(const int64_t *d, const int64_t *counts, int rank, i
     peak = std::max(peak, std::max(tx, rx));
     blocked[i][i] = true;
   }
-  int largest[P - 1] = {};
-  for (int r = 0; r < P - 1; ++r) {
-    int perm[P];
-    if (!match(d, blocked, perm)) {
-      return -3;
-    }
-    int high = 0;
-    for (int i = 0; i < P; ++i) high = std::max(high, int(d[i * P + perm[i]]));
-    int pos = r;
-    while (pos && largest[pos - 1] < high) {
-      largest[pos] = largest[pos - 1];
-      std::copy_n(order + (pos - 1) * P, P, order + pos * P);
-      --pos;
-    }
-    largest[pos] = high;
-    std::copy_n(perm, P, order + pos * P);
+  if (cut_caps) {
+    if (cyclic || !recursive_matchings(d, cut_caps, order)) return -3;
+    if (bwrecurse) bandwidth_order(d, order);
+  } else if (!matchings(d, blocked, order, cyclic ? RoundRobin : MaxWeight, nullptr)) {
+    return -3;
   }
   int *info = buffer + (1 + (P - 1) * segments) * 8;
   for (int k = 0; k < P; ++k) {

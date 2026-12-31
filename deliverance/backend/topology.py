@@ -56,3 +56,60 @@ def group_sides(group):
     own = torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
     dist.all_gather_object(uuids, f"GPU-{own}", group=group)
     return min_cut_sides(pcie_weight(uuids))
+
+
+def cut_capacities(weight, port=55., pair=55., socket=110.):
+    """Advent EP8 directional GB/s, indexed by two disjoint rank masks.
+
+    Model full-rate same-socket transfers and one shared cross-socket uplink
+    per PCIe pair. The defaults are estimates. NVML supplies proximity only.
+    """
+    weight = np.asarray(weight, dtype=float)
+    rates = np.array([port, pair, socket])
+    if not np.all(np.isfinite(rates) & (rates > 0)):
+        raise ValueError("Expected positive finite cut bandwidths")
+    if weight.shape != (8, 8) or not np.allclose(weight, weight.T):
+        raise ValueError("Recursive cuts require Advent's eight-GPU topology")
+    remote = weight == weight[0, 1:].min()
+    np.fill_diagonal(remote, False)
+    side = remote[0]
+    near = weight == weight[0, 1:].max()
+    np.fill_diagonal(near, False)
+    if (side.sum() != 4 or not np.array_equal(remote, side[:, None] != side)
+            or not np.all(near.sum(1) == 1) or (near & remote).any()):
+        raise ValueError("Expected two sockets with two PCIe pairs each")
+    partners = np.argmax(near, axis=1)
+    pair_id = np.minimum(np.arange(8), partners)
+    caps = np.zeros((256, 256), dtype=np.float64)
+    for width in (1, 2, 4):
+        groups = [(sum(1 << i for i in g), g) for g in itertools.combinations(range(8), width)]
+        for a, left in groups:
+            for b, right in groups:
+                if a & b or a >= b:
+                    continue
+                # Match within each socket up to its smaller endpoint count.
+                # Excess senders on one socket must use the remote path.
+                excess = sum(int(side[i]) for i in left) - sum(int(side[i]) for i in right)
+                capacity = (width - abs(excess)) * port
+                if excess:
+                    sources = {pair_id[i] for i in left if side[i] == (excess > 0)}
+                    sinks = {pair_id[i] for i in right if side[i] == (excess < 0)}
+                    capacity += min(abs(excess) * port, min(len(sources), len(sinks)) * pair, socket)
+                caps[a, b] = caps[b, a] = capacity
+    return caps
+
+
+@functools.lru_cache(None)
+def group_cut_capacities(group):
+    """Discover physical placement once per EP group, outside timed forwards."""
+    import os
+
+    uuids = [None] * dist.get_world_size(group)
+    own = torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+    dist.all_gather_object(uuids, f"GPU-{own}", group=group)
+    rates = [float(os.getenv(f"CUT_{name}_GBPS", default))
+             for name, default in (("PORT", 55), ("PAIR", 55), ("SOCKET", 110))]
+    caps = cut_capacities(pcie_weight(uuids), *rates)
+    if dist.get_rank(group) == 0:
+        print("Recursive cut EP order", uuids, "port/pair/socket GB/s", rates, flush=True)
+    return caps

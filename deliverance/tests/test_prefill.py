@@ -146,6 +146,31 @@ def test_moe_tbo_schedule(monkeypatch):
     ]
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("idle", [True, False])
+def test_tbo_single_token(idle):
+    parent = context([1], pad=3)
+    parent._bookkeeping_no_real_work = idle
+    parent.num_prefill_requests = int(not idle)
+    decoder = SimpleNamespace(pre_process=True, training=False, final_layernorm=None)
+    mask = torch.tensor([[idle, True, True, True]])
+
+    class Step:
+        completed = 1
+
+        def __call__(self, states, children):
+            assert len(states) == len(children) == 2
+            assert torch.equal(states[0], states[1])
+            assert torch.equal(children[0]["padding_mask"], mask)
+            assert children[1]["padding_mask"].all()
+            return [states[0] + 1, states[1] - 1]
+
+    x = torch.zeros(4, 1, 8)
+    y = prefill_decoder(decoder, [Step(), Step()], x, parent, padding_mask=mask,
+                        dynamic_inference_decode_only=idle)
+    assert torch.equal(y, x + 2)
+
+
 def context(lengths, pad=0):
     n = sum(lengths)
     pos = torch.cat(
@@ -305,3 +330,30 @@ def test_isolated_prefill_report(tmp_path):
     )
     with pytest.raises(ValueError, match="trials.csv"):
         prefill(tmp_path, 2, "test", 2, 1)
+
+
+def test_online_report(tmp_path):
+    import csv
+    import json
+
+    from deliverance.online import report
+
+    run = tmp_path / "case"
+    run.mkdir()
+    trace = dict(dataset="mixed_short_long", truncated=0, rps=8, offsets=[0, 0.1],
+                 methods=["stock", "cyclic", "bwrecurse"])
+    (run / "arrivals.json").write_text(json.dumps(trace))
+    for method, elapsed in zip(trace["methods"], (4, 2, 1)):
+        records = [
+            dict(index=i, scheduled_s=t, sent_s=t, finished_s=elapsed, status="Status.COMPLETED",
+                 input_tokens=32, output_tokens=1, ttft_ms=elapsed*100, latency_ms=elapsed*200, lag_ms=0)
+            for i, t in enumerate(trace["offsets"])
+        ]
+        (run / f"{method}.jsonl").write_text("\n".join(map(json.dumps, reversed(records))))
+    report(run, tmp_path)
+    assert (run / "summary.tsv").read_bytes() == (tmp_path / "summary.tsv").read_bytes()
+    with (run / "summary.tsv").open() as f:
+        row = list(csv.DictReader(f, delimiter="\t"))[-1]
+    assert float(row["throughput_gain_pct_vs_cyclic"]) == 100
+    assert float(row["ttft_p95_reduction_pct_vs_stock"]) == 75
+    assert row["latency_p50_reduction_pct_vs_tbo_prefill"] == ""

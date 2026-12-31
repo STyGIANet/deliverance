@@ -7,7 +7,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deliverance.methods import COMPUTE_SCHEDULES, MEGAKERNEL_METHODS, METHODS, UNIQUE_KERNELS
+from deliverance.backend.topology import group_cut_capacities
+from deliverance.methods import (
+    BW_RECURSE, COMPUTE_SCHEDULES, CUT_RECURSE, MEGAKERNEL_METHODS, METHODS, UNIQUE_KERNELS,
+)
 from megatron.core.tensor_parallel import all_to_all
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from deliverance.integration import routed
@@ -94,6 +97,10 @@ def make_bank(layers, methods=METHODS):
             c.moe_decomposed_order = "largest_first"
             d = cls(m.num_local_experts, m.local_expert_indices, c, pg)
             d.compute_schedule = COMPUTE_SCHEDULES.get(name, "static")
+            d.cyclic = name == "cyclic"
+            if name in (CUT_RECURSE, BW_RECURSE):
+                d.bwrecurse = name == BW_RECURSE
+                d.cut_caps = group_cut_capacities(d.ep_group)
             d.persistent_serial = name.endswith("_serial")
             if name in UNIQUE_KERNELS:
                 d.unique_tokens = True
